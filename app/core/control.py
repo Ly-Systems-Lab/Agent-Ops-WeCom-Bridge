@@ -178,10 +178,13 @@ class ControlInbox:
             self._reply(cid, cmd, False, "❌ `args` 必须是对象")
             return
         self._log.info("[control] 收到 %s by=%s args=%s", cmd, by or "(未署名)", args)
-        post = None
+        post, extra = None, None
         try:
             res = fn(args, by)
-            if isinstance(res, tuple) and len(res) == 3:
+            if isinstance(res, tuple) and len(res) == 4:
+                # 4 元组 = 回执里还要带机器可读的附加字段（`stop_*` 的 `ack`）。
+                ok, text, post, extra = res
+            elif isinstance(res, tuple) and len(res) == 3:
                 ok, text, post = res
             else:
                 ok, text = res
@@ -190,19 +193,23 @@ class ControlInbox:
             ok, text = False, f"❌ 执行失败：{type(e).__name__}: {e}"
         # ⚠️ **先写回执、再跑后续动作**：`switch_platform` 的后续动作会把进程换掉，
         #    反过来写的话，投递方永远等不到回执（看起来像"没生效"）。
-        self._reply(cid, cmd, bool(ok), str(text or ""))
+        self._reply(cid, cmd, bool(ok), str(text or ""), extra)
         if callable(post):
             try:
                 post()
             except Exception as e:                 # noqa: BLE001
                 self._log.exception("[control] %s 的后续动作失败：%s", cmd, e)
 
-    def _reply(self, cid, cmd, ok, text):
+    def _reply(self, cid, cmd, ok, text, extra=None):
+        d = {"id": cid, "cmd": cmd, "ok": bool(ok), "text": text,
+             "ts": time.time()}
+        # 附加字段（`ack` 等）只能**新增**，不许改写标准字段 ——
+        # 投递方靠 `ok`/`text` 判"成功/失败"，被处理器悄悄覆盖会让判断失真。
+        if isinstance(extra, dict):
+            d.update({k: v for k, v in extra.items() if k not in d})
         try:
             os.makedirs(self.done, exist_ok=True)
-            _atomic_write(os.path.join(self.done, cid + ".json"),
-                          {"id": cid, "cmd": cmd, "ok": bool(ok),
-                           "text": text, "ts": time.time()})
+            _atomic_write(os.path.join(self.done, cid + ".json"), d)
         except Exception as e:                     # noqa: BLE001
             self._log.error("[control] 回执写不出去（%s）：%s", cid, e)
 

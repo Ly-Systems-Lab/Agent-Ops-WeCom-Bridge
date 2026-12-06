@@ -62,7 +62,7 @@ from common import (  # noqa: F401  （常量与配置）
     STREAM_LATCH_SEC, STREAM_LIMIT, STREAM_MAX_SEC, TASK_NAME, WATCHDOG_SEC,
     WS_URL, bridge_instance, bridge_instance_problem, cfg, cfg_bool, cfg_int,
     default_approval_dir, gate_shim_dir, load_env, log, mutex_name, parse_labels,
-    parse_list, task_name, whitelist_gate, write_gate_shims,
+    parse_list, read_version, task_name, whitelist_gate, write_gate_shims,
 )
 from host import (  # noqa: F401  （宿主基建）
     DailyFileHandler, _autostart_xml, _schtasks, _xml_escape,
@@ -166,6 +166,14 @@ class _BridgeCommon(CoreMixin):
         self.control_dir = control_dir or ""
         self._control_inbox = None
         self._control_dead = False     # 建不出目录时置位，别让看门狗每 20 秒重撞一次
+        # 证据库（v2.0.0）。**懒打开**：没配置控制目录（老单测 / 特殊实例）就不建，
+        # 也绝不让"记不了账"拖住急停 —— `_ledger_opt()` 失败时返回 None。
+        self._ledger = None
+        self._ledger_broken = False
+        # `/task` 的待确认草案（按会话）。**必须有 TTL** —— 否则一句普通的 "1"
+        # 会在十分钟后仍然启动一个任务。
+        self._pending_tasks = {}
+        self._pending_lock = threading.Lock()
         # 切换发起时记下"回哪条消息报结果"（`chatid, chat_type`）。成功时由
         # `_platform_switch_exit` 在断开之前发最后一条 —— 否则用户只会看到
         # "正在拉起…" 然后这边就没声了，会以为失败了（2026-11-13 用户实测反馈）。
@@ -601,7 +609,8 @@ def main():
     if inst_problem:
         log.error("[main] %s —— 拒绝启动（改正 .env 后重试）", inst_problem)
         return 2
-    log.info("[main] 平台 = %s%s", platform, f" · 实例 = {inst}" if inst else "")
+    log.info("[main] 版本 = %s · 平台 = %s%s",
+             read_version(), platform, f" · 实例 = {inst}" if inst else "")
 
     # 切换器。**构造是纯的**（不碰进程、不写盘），`on_ready` 要等 bridge 建好才接得上。
     # 看守时长做成旋钮：网络差的时候 25 秒可能不够（新进程要现读 .env、建目录、

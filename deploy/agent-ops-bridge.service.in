@@ -1,0 +1,20 @@
+[Unit]
+Description=Agent-Ops WeCom Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+Group=__USER__
+WorkingDirectory=__ROOT__
+Environment=HOME=__HOME__
+Environment=LANG=C.UTF-8
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__ROOT__/.venv/bin/python -X utf8 __ROOT__/app/bridge.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

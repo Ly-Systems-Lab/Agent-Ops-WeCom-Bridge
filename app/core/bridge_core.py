@@ -15,12 +15,36 @@ import time
 import urllib.request
 from datetime import datetime
 
-from common import APPROVAL_POLL_SEC, PROGRESS_HEARTBEAT_SEC, knob, log
+from common import (APPROVAL_POLL_SEC, PROGRESS_HEARTBEAT_SEC, cfg, cfg_int,
+                    knob, log)
+from core import (audit, audit_llm, children as children_mod, criteria,
+                  scope_token, task_flow)
+from core.ledger import (LIGHT_TEXT_CLIP, Ledger, LedgerError, iso,
+                         new_task_id)
 from core.model_store import valid_model_name
 from core.platform_switch import platform_list_text
 from core.exec_identity import describe as _exec_identity
-from core.runner import approval_configured
+from core.runner import (action_log_configured, approval_configured,
+                         token_gate_configured)
 from core.text import _looks_like_resume_failure, safe_to_retry_resume
+
+# P3 语义稽核：**每任务最多 1 次**（契约 §9.4）。用进程级集合去重 ——
+# 自动触发（收尾后台线程）与 `/audit --llm`（人手动）不能同时跑两遍。
+_LLM_LOCK = threading.Lock()
+_LLM_RUNNING = set()
+
+
+def _llm_claim(task_id):
+    with _LLM_LOCK:
+        if task_id in _LLM_RUNNING:
+            return False
+        _LLM_RUNNING.add(task_id)
+        return True
+
+
+def _llm_release(task_id):
+    with _LLM_LOCK:
+        _LLM_RUNNING.discard(task_id)
 
 
 class ProgressPump:
@@ -289,6 +313,1073 @@ class CoreMixin:
         return "当前没有正在跑的任务。"
 
 
+    # -- 急停（v2.0.0 §4 / P0 §5）：一条函数，两个入口 --
+    #
+    # 为什么不是"把 /stop 加个计数"：**停协作 Agent ≈ 停调度，不等于停执行**。
+    # 所以这里交付的不是"停了一下"，而是一份**清单 + 回执**：
+    #   停了什么、哪个没停住、为什么。没有回执的急停等于没停。
+    #
+    # ⚠️ 措辞是安全的一部分：只有 `all_stopped` 才能说「已停止」。
+    #    `failed` 说成「当前没有任务」是最危险的误报（契约 §4.4）。
+
+    def _ledger_opt(self):
+        """证据库，**best-effort**：打不开就返回 None，绝不阻断停止。
+
+        位置跟着控制目录走（`<root>/data/control` ⇒ `<root>/data/ledger.db`），
+        这样 hook 的硬 deny（`data/ledger.db`）刚好覆盖它。
+        """
+        if self._ledger is not None or self._ledger_broken:
+            return self._ledger
+        cd = getattr(self, "control_dir", "") or ""
+        if not cd:
+            # 没配置控制目录 = 这个实例不落证据（老单测 / 特殊用法）。
+            self._ledger_broken = True
+            return None
+        path = os.path.join(os.path.dirname(cd), "ledger.db")
+        try:
+            self._ledger = Ledger(path)
+            log.info("[ledger] 证据库 = %s", path)
+        except LedgerError as e:
+            self._ledger_broken = True
+            log.error("[ledger] 打不开（%s）—— 记录降级，停止照常", e)
+        return self._ledger
+
+    def _stop_scope(self, scope, actor="", why="急停"):
+        """按范围停止，返回 §5.3 的 ack（**不直接回话**，调用方决定怎么呈现）。
+
+        `scope`：
+            `{"kind":"task","task_id":…}`     —— 停这个任务 + 它的全部子任务（P1）
+            `{"kind":"session","chat_id":…,"chat_type":1|2}`
+            `{"kind":"global"}`
+            `{"kind":"device",…}`             —— 数据面阶段才实现（明确"未实现"）
+
+        P1 起清单里多了 `kind="child"`：登记过的子任务。**先吊销令牌、再杀进程**
+        （顺序即安全：漏网的执行端下一拍就被闸门拦住）。
+        """
+        t0 = time.time()
+        kind = str((scope or {}).get("kind") or "")
+        ack = {"type": "stop_ack", "scope": kind,
+               "at": iso(time.time()), "elapsed_ms": 0,
+               "task_id": None, "inventory": [], "not_stopped": [],
+               "children_supported": True,
+               "revoked": {"tasks": [], "global": False, "errors": []},
+               "ledger": {"task_id": None, "recorded": False},
+               "verdict": "nothing_running"}
+
+        def finish():
+            ack["elapsed_ms"] = int((time.time() - t0) * 1000)
+            return ack
+
+        if kind == "device":
+            ack["verdict"] = "failed"
+            ack["reason"] = "device_not_implemented"
+            return finish()
+        if kind not in ("task", "session", "global"):
+            ack["verdict"] = "failed"
+            ack["reason"] = "bad_scope"
+            return finish()
+
+        task_id = str((scope or {}).get("task_id") or "").strip()
+        if kind == "task":
+            if not task_id:
+                ack["verdict"] = "failed"
+                ack["reason"] = "missing_task_id"
+                return finish()
+            ack["task_id"] = task_id
+            led0 = self._ledger_opt()
+            reg0 = self._children()
+            row = led0.get_task(task_id) if led0 is not None else None
+            has_kids = bool(reg0.descendants(task_id)) if reg0 is not None else False
+            # 账本里没有、登记表里也没有 ⇒ 很可能是打错了 id。**别说成"没有在跑"**
+            # —— 那会让一个真正在跑的任务被当成不存在。
+            if led0 is not None and row is None and not has_kids:
+                ack["verdict"] = "failed"
+                ack["reason"] = "unknown_task"
+                return finish()
+            keys = [(row.get("chat_id"), row.get("chat_type"))] if row else []
+        elif kind == "session":
+            cid = str((scope or {}).get("chat_id") or "")
+            ct = (scope or {}).get("chat_type")
+            if not cid:
+                ack["verdict"] = "failed"
+                ack["reason"] = "missing_chat_id"
+                return finish()
+            if ct in (1, 2, "1", "2"):
+                keys = [(cid, int(ct))]
+            else:
+                # 不知道类型就把两种都停 —— 宁可多停一个不存在的会话，
+                # 也别因为参数猜错而"报了已停止、其实还在跑"。
+                keys = [(cid, 1), (cid, 2)]
+        else:
+            keys = None
+
+        try:
+            with self._job_lock:
+                runners = dict(self._runners)
+            with self._approval_lock:
+                apprs = {rid: dict(v) for rid, v in self._approvals.items()
+                         if not v.get("resolved")}
+            if keys is None:
+                sessions = list(dict.fromkeys(
+                    list(runners)
+                    + [(v.get("chatid"), v.get("chat_type")) for v in apprs.values()]))
+            else:
+                sessions = keys
+
+            # 子任务：task = 它和全部子孙；session = 本会话；global = 全部。
+            reg = self._children()
+            if reg is None:
+                kids = []
+            elif kind == "task":
+                kids = reg.descendants(task_id)
+            elif kind == "session":
+                by_id = {}
+                for cid, ct in sessions:
+                    for k in reg.list(session=(str(cid), str(ct))):
+                        by_id[k["child_id"]] = k
+                kids = list(by_id.values())
+            else:
+                kids = reg.list()
+
+            # ⓪ **先吊销令牌**（P1）：这一步不依赖能不能杀掉进程。
+            #    杀进程管"立刻"，令牌管"漏网的" —— 漏网者在别的会话/别的机器上时，
+            #    只有这一步真的生效。撤销后再杀，顺序本身就是安全。
+            base = self._root_dir()
+            if base:
+                try:
+                    if kind == "global":
+                        scope_token.revoke_global(base)
+                        ack["revoked"]["global"] = True
+                    else:
+                        ids = set()
+                        if kind == "task":
+                            ids.add(task_id)
+                        else:
+                            ids.update(self._running_task_ids(sessions))
+                        for k in kids:
+                            ids.add(str(k.get("child_id")))
+                        if ids:
+                            scope_token.revoke_tasks(base, sorted(ids))
+                            ack["revoked"]["tasks"] = sorted(ids)
+                except Exception as e:             # noqa: BLE001
+                    log.error("[stop] 令牌吊销失败：%s", e)
+                    ack["revoked"]["errors"].append("%s: %s" % (type(e).__name__, e))
+                log.info("[stop] 令牌吊销 scope=%s global=%s tasks=%s errors=%s",
+                         kind, ack["revoked"]["global"],
+                         ack["revoked"]["tasks"], ack["revoked"]["errors"])
+
+            # ① 先收口待审批（顺序不能反：进程正在死、卡片仍有效 ⇒ 用户点下去
+            #    会写进一条真的 allow，2026-11-07 实测）。
+            for cid, ct in sessions:
+                mine = [(rid, v) for rid, v in apprs.items()
+                        if (v.get("chatid"), v.get("chat_type")) == (cid, ct)]
+                if not mine:
+                    continue
+                try:
+                    self._cancel_pending_approvals(cid, ct, why)
+                    ok = True
+                except Exception as e:             # noqa: BLE001
+                    log.exception("[stop] 收口审批失败：%s", e)
+                    ok = False
+                for rid, v in mine:
+                    ack["inventory"].append({
+                        "kind": "approval", "id": rid,
+                        "label": "待审批：%s" % (v.get("tool") or "?"),
+                        "before": "pending", "after": "denied" if ok else "pending",
+                        "ok": ok})
+
+            # ② 再杀进程（复核 `kill_current` 的结论，不自己猜）
+            for cid, ct in sessions:
+                r = runners.get((cid, ct))
+                if r is None:
+                    continue
+                pid = getattr(getattr(r, "_proc", None), "pid", None)
+                try:
+                    killed = bool(r.kill_current())
+                except Exception as e:             # noqa: BLE001
+                    log.exception("[stop] kill_current 失败：%s", e)
+                    killed = False
+                status = getattr(r, "kill_status", "")
+                if killed:
+                    after = "exited"
+                elif status == "idle":
+                    after = "idle"        # 本来就没在跑（占位但还没起进程）
+                else:
+                    after = "running"
+                label = os.path.splitext(
+                    os.path.basename(getattr(r, "exe", "") or ""))[0] or "claude"
+                entry = {"kind": "process", "id": str(pid or ""),
+                         "label": label,
+                         "before": "running", "after": after,
+                         "ok": killed or status == "idle"}
+                ack["inventory"].append(entry)
+
+            # ③ 再杀子任务（登记表里的）。**没停住的不许写成已停**：
+            #    远端 / 没有 PID 的，令牌已吊销，但进程本身未确认。
+            for k in kids:
+                kid_id = str(k.get("child_id"))
+                host = str(k.get("host") or "local").lower()
+                pid = k.get("pid")
+                if host not in ("", "local"):
+                    after, ok = "remote", False
+                elif not pid:
+                    after, ok = "no_pid", False
+                else:
+                    ok, _note = children_mod.kill_pid(pid)
+                    after = "exited" if ok else "still_running"
+                ack["inventory"].append({
+                    "kind": "child", "id": kid_id,
+                    "label": k.get("label") or "child", "pid": pid,
+                    "before": "running", "after": after, "ok": ok})
+                if reg is not None:
+                    try:
+                        if ok:
+                            reg.mark_stopped(kid_id, "killed")
+                        elif after in ("remote", "no_pid"):
+                            # 进程未确认，但授权已经没了 —— 记 lost，别让它永远"在跑"。
+                            reg.update(kid_id, status="lost",
+                                       stop_reason=after + "_token_revoked",
+                                       stopped_at=int(time.time()))
+                        # still_running：保持 running，下一次还能再试
+                    except Exception as e:         # noqa: BLE001
+                        log.error("[stop] 子任务 %s 状态写不进去：%s", kid_id, e)
+
+            if ack["not_stopped"] or any(not e["ok"] for e in ack["inventory"]):
+                ack["not_stopped"] = [e for e in ack["inventory"] if not e["ok"]]
+                ack["verdict"] = "partial"
+            elif not ack["inventory"]:
+                ack["verdict"] = "nothing_running"
+            else:
+                ack["verdict"] = "all_stopped"
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[stop] 停止机制自身出错：%s", e)
+            ack["verdict"] = "failed"
+            ack["reason"] = "%s: %s" % (type(e).__name__, e)
+
+        ack["elapsed_ms"] = int((time.time() - t0) * 1000)
+        led = self._ledger_opt()
+        if led is not None:
+            try:
+                # 落库的副本**不带 ledger 字段**：否则会留下一条自相矛盾的证据
+                # （`recorded:false`），事后看账的人分不清"没记"还是"记了这句"。
+                led.add_intervention(None, actor or "?", "stop",
+                                     {k: v for k, v in ack.items()
+                                      if k != "ledger"})
+                led.add_event(None, "stop", {"scope": kind,
+                                             "verdict": ack["verdict"],
+                                             "stopped": len(ack["inventory"])
+                                             - len(ack["not_stopped"]),
+                                             "not_stopped": len(ack["not_stopped"])})
+                ack["ledger"]["recorded"] = True
+            except Exception as e:                 # noqa: BLE001
+                log.error("[ledger] 急停记录写不进去：%s", e)
+        return finish()
+
+    def _stop_ack_text(self, ack):
+        """把 ack 变成人话。**措辞是安全的一部分** —— 见 §5.4 / §5.6。"""
+        scope_txt = {"task": "任务级", "session": "会话级", "global": "全局"}.get(
+            ack.get("scope"), str(ack.get("scope") or ""))
+        if ack.get("scope") == "task" and ack.get("task_id"):
+            scope_txt = "任务 %s" % ack["task_id"]
+        v = ack.get("verdict")
+        reason = ack.get("reason") or ""
+
+        if v == "failed":
+            if reason == "device_not_implemented":
+                return ("❌ 设备级急停**还没有实现**（数据面阶段才接）。\n"
+                        "> 控制面现在能停的只有任务级 / 会话级 / 全局。")
+            if reason == "bad_scope":
+                return ("❌ 停止失败：scope 不合法"
+                        "（只认 task / session / global / device）。")
+            if reason == "missing_chat_id":
+                return "❌ 停止失败：会话级急停缺少 chat_id。"
+            if reason == "missing_task_id":
+                return "❌ 停止失败：任务级急停缺少 task_id。"
+            if reason == "unknown_task":
+                return ("❌ 停止失败：账本和子任务登记表里都没有这个任务。\n"
+                        "> 可能是 id 打错了。**不要以为「没有在跑」** —— "
+                        "换 `stop --all` 或按会话停更稳。")
+            return (f"❌ **停止失败**（{scope_txt}）：{reason}\n\n"
+                    "> 可能还有东西在跑。**请不要以为已经停了。**")
+
+        if v == "nothing_running":
+            return f"ℹ️ 当前没有正在跑的任务（{scope_txt}）。"
+
+        lines = [("⏹ 已停止（%s）" % scope_txt) if v == "all_stopped"
+                 else ("⚠️ 部分未停住（%s）" % scope_txt)]
+        for e in ack.get("inventory") or []:
+            if e["kind"] == "process":
+                lines.append("· 进程 %s(%s)：%s" % (
+                    e["label"], e["id"] or "?",
+                    "已退出" if e["after"] == "exited" else
+                    ("本来就没在跑" if e["after"] == "idle" else "5 秒内未退出")))
+        kids = [e for e in ack.get("inventory") or [] if e["kind"] == "child"]
+        if kids:
+            okn = sum(1 for e in kids if e["ok"])
+            lines.append("· 子任务 %d 个：已停 %d / 未停住 %d" %
+                         (len(kids), okn, len(kids) - okn))
+        appr = [e for e in ack.get("inventory") or [] if e["kind"] == "approval"]
+        if appr:
+            lines.append("· 待审批 %d 条：已按拒绝收口" % len(appr))
+        rev = ack.get("revoked") or {}
+        if rev.get("global"):
+            lines.append("· 令牌：**全局已吊销**（所有执行端下一步都会被拒）")
+        elif rev.get("tasks"):
+            lines.append("· 令牌：已吊销 %d 个（%s）" %
+                         (len(rev["tasks"]), "、".join(rev["tasks"][:4])
+                          + ("…" if len(rev["tasks"]) > 4 else "")))
+        if rev.get("errors"):
+            lines.append("· ⚠️ 令牌吊销出错：%s" % "；".join(rev["errors"]))
+        if ack.get("not_stopped"):
+            def _why(e):
+                if e.get("kind") != "child":
+                    return ""
+                return {"remote": "（远端，令牌已吊销）",
+                        "no_pid": "（无 PID，令牌已吊销）",
+                        "still_running": "（5 秒内未退出）"}.get(e.get("after"), "")
+            lines.append("· 未停住：" + "、".join(
+                "%s(%s)%s" % (e["label"], e["id"] or "?", _why(e))
+                for e in ack["not_stopped"]))
+            lines.append("")
+            lines.append("请到电脑上按 PID 确认（`tasklist /FI \"PID eq <pid>\"`），"
+                         "**别以为已经停了**。")
+        else:
+            lines.append("· 未停住：无")
+        lines.append("账本：" + ("已记录" if ack["ledger"]["recorded"]
+                               else "未记录（证据库不可用）"))
+        if ack.get("elapsed_ms"):
+            lines.append("> 用时 %d ms" % ack["elapsed_ms"])
+        return "\n".join(lines)
+
+
+    # -- 合同模式（/task）：起草 → 人确认 → 冻结 → 执行 → 桥侧求值 --
+
+    def _task_dir(self, *parts):
+        """证据库的附属目录（判据文件 / JSONL 导出），跟控制目录同源。"""
+        cd = getattr(self, "control_dir", "") or ""
+        if not cd:
+            return ""
+        return os.path.join(os.path.dirname(cd), "ledger", *parts)
+
+    def _data_dir(self):
+        """`<root>/data`。控制目录是 `<root>/data/control`，同源推回来。"""
+        cd = getattr(self, "control_dir", "") or ""
+        return os.path.dirname(cd) if cd else ""
+
+    def _root_dir(self):
+        d = self._data_dir()
+        return os.path.dirname(d) if d else ""
+
+    def _action_log_path(self, task_id):
+        """动作流（稽核的原始证据）：`data/runtime/actions/<task>.jsonl`。
+
+        放在 runtime 而不是证据库：它是**原料**，任务收尾被读进 `audit_report`
+        事件后才成为证据。保留原文件便于事后复核（不自动删）。
+        """
+        d = self._data_dir()
+        if not d:
+            return ""
+        return os.path.join(d, "runtime", "actions", "%s.jsonl" % task_id)
+
+    def _children(self):
+        """子任务登记表；没有控制目录（老单测 / 特殊用法）返回 None。"""
+        d = self._data_dir()
+        if not d:
+            return None
+        try:
+            return children_mod.Registry(os.path.join(d, "runtime", "children.json"))
+        except Exception as e:                     # noqa: BLE001
+            log.error("[children] 登记表不可用：%s", e)
+            return None
+
+    def _running_task_ids(self, sessions):
+        """这些会话里**正在跑**的合同任务（用于会话级急停吊销令牌）。
+
+        账本不可用时返回空列表 —— 令牌吊销是"多做一步"，不该把停止本身拖垮。
+        """
+        led = self._ledger_opt()
+        if led is None:
+            return []
+        want = {(str(c), str(t)) for c, t in (sessions or [])}
+        try:
+            rows = led.list_tasks(limit=200, status="running")
+        except Exception as e:                     # noqa: BLE001
+            log.error("[stop] 查运行中任务失败：%s", e)
+            return []
+        return [r["task_id"] for r in rows
+                if (str(r.get("chat_id")), str(r.get("chat_type"))) in want]
+
+    def _pending_put(self, slot, item):
+        with self._pending_lock:
+            self._pending_tasks[slot] = item
+
+    def _pending_get(self, slot):
+        """取待确认草案；**过期即作废**（否则一句普通的 "1" 会启动任务）。"""
+        now = time.time()
+        with self._pending_lock:
+            it = self._pending_tasks.get(slot)
+            if it is None:
+                return None
+            if now - float(it.get("created") or 0) > task_flow.CONFIRM_TTL_SEC:
+                self._pending_tasks.pop(slot, None)
+                log.info("[task] 判据草案过期作废（%s）", slot)
+                return None
+            return dict(it)
+
+    def _pending_pop(self, slot):
+        with self._pending_lock:
+            return self._pending_tasks.pop(slot, None)
+
+    def _actor_name(self):
+        exe = getattr(self.runner, "exe", "") or ""
+        return os.path.splitext(os.path.basename(exe))[0] or "agent"
+
+    def _task_async(self, request, chatid, chat_type, userid, response_url,
+                    note=""):
+        """起草放到旁路线程：一次只读调查最多 60 秒，**不能堵回调线程**
+        （`/stop` 也在同一条线上）。"""
+        def _go():
+            try:
+                text = self._task_draft(request, chatid, chat_type, userid, note)
+            except Exception as e:                 # noqa: BLE001
+                log.exception("[task] 起草失败")
+                text = "⚠️ 起草时出错：%s: %s" % (type(e).__name__, e)
+            self.plat_reply(response_url, text)
+        threading.Thread(target=_go, daemon=True, name="task-draft").start()
+
+    def _task_draft(self, request, chatid, chat_type, userid, note=""):
+        request = (request or "").strip()
+        if not request:
+            return ("用法：`/task <你的请求>`\n"
+                    "> 合同模式：先起草**判据**（这件事算不算成），你确认后才会执行。")
+        slot = (chatid, chat_type)
+        with self._job_lock:
+            if slot in self._current:
+                return "⏳ 本会话还有任务在跑，等它结束（或先 `/stop`）再起草判据。"
+            if len(self._current) >= self.max_concurrent:
+                return ("⏳ 已有 %d 个会话在跑（上限 %d），稍后再起草。"
+                        % (len(self._current), self.max_concurrent))
+            # 占位：从这一刻起，普通消息会看到"忙碌"，`/stop` 也能停到起草进程。
+            self._current[slot] = {"started": time.time(), "text": request[:60],
+                                   "userid": userid, "chatid": chatid,
+                                   "mode": "draft"}
+        r = self._attach_runner(chatid, chat_type)
+        try:
+            # 合同模式 fail-closed：没有证据库就不开始（§6）。
+            if self._ledger_opt() is None:
+                return ("❌ **证据库不可用，合同模式拒绝启动。**\n"
+                        "> 合同的意义就是证据；没有账本，任务不会开始。")
+            _, cwd = self._session_for(chatid, chat_type, userid)
+            ok, why = approval_configured(cwd, getattr(self.runner, "sources", ""))
+            if not ok:
+                return ("❌ 合同模式需要审批闸门：起草阶段靠它把写操作**全部拦下**。\n"
+                        "> %s" % why)
+            # 令牌闸门也提前查：否则起草完、人点了「开始」才被拒，白等一轮。
+            okt, whyt = token_gate_configured(
+                cwd, getattr(self.runner, "sources", ""))
+            if not okt:
+                return ("❌ 这个目录的**令牌闸门**还没就绪，合同模式不会开始。\n> %s"
+                        % whyt)
+            r.timeout = min(float(getattr(r, "timeout", 600) or 600),
+                            task_flow.PLAN_TIMEOUT_SEC)
+            log.info("[task] 起草开始 chat=%s/%s 预算=%ds note=%.40r",
+                     chatid, chat_type, task_flow.PLAN_TIMEOUT_SEC, note)
+            res = r.run(task_flow.build_prompt(request, note), None, cwd,
+                        extra_env={"CC_PLAN_ONLY": "1"})
+            text = (res or {}).get("text") or ""
+            if (res or {}).get("timed_out"):
+                return ("❌ 起草超时（%d 秒内没有给出判据）。\n"
+                        "> 把请求缩窄一点再试。" % task_flow.PLAN_TIMEOUT_SEC)
+            if (res or {}).get("is_error"):
+                return "❌ 起草失败：%s" % (" ".join(text.split())[:400] or "（无输出）")
+            draft = task_flow.extract_json(text)
+            if draft is None:
+                return ("❌ 起草失败：模型没有给出合法 JSON，**没有冻结任何东西**。\n"
+                        "> 原文（前 400 字）：%s\n"
+                        "> 可以回 2 重拟，或把请求说得更具体。"
+                        % (" ".join(text.split())[:400] or "（无输出）"))
+            task_id = new_task_id()
+            req_sha = criteria.sha256_text(request)
+            try:
+                doc = task_flow.build_doc(task_id, req_sha, draft)
+            except criteria.CriteriaError as e:
+                return ("❌ 起草出的判据不合法，**已拒绝冻结**：\n> %s\n"
+                        "> 回 2 重拟，或把请求说得更具体。" % e)
+            self._pending_put(slot, {"task_id": task_id, "doc": doc,
+                                     "request": request, "note": note,
+                                     "created": time.time(), "userid": userid,
+                                     "chatid": chatid, "chat_type": chat_type})
+            log.info("[task] 起草完成 task=%s 判据=%d", task_id,
+                     len(doc.get("items") or []))
+            return task_flow.format_confirm_text(doc)
+        finally:
+            with self._job_lock:
+                self._current.pop(slot, None)
+                self._runners.pop(slot, None)
+
+    def _task_cancel(self, pend, userid):
+        led = self._ledger_opt()
+        if led is not None:
+            try:
+                led.add_intervention(pend.get("task_id"), "human:%s" % userid,
+                                     "cancel", {"stage": "draft"})
+            except Exception as e:                 # noqa: BLE001
+                log.error("[ledger] 取消记录写不进去：%s", e)
+        return "已取消这份判据草案 —— **没有执行任何东西**。"
+
+    def _task_start(self, pend, chatid, chat_type, userid):
+        """人点「开始」：冻结 ⇒ 写账本 ⇒ 起正式任务。返回 `(ok, text)`。"""
+        doc = pend["doc"]
+        task_id = pend["task_id"]
+        request = pend["request"]
+        slot = (chatid, chat_type)
+
+        # 先占槽位再冻结：冻结是不可逆的（同一 task_id 只能冻结一次），
+        # 不能冻结完才发现这一轮根本起不来。
+        with self._job_lock:
+            if slot in self._current:
+                return False, "⏳ 本会话刚有任务在跑，本次没有启动。请重新 `/task`。"
+            if len(self._current) >= self.max_concurrent:
+                return False, ("⏳ 已有 %d 个会话在跑（上限 %d），本次没有启动。"
+                               % (len(self._current), self.max_concurrent))
+            self._current[slot] = {"started": time.time(),
+                                   "text": request[:60], "userid": userid,
+                                   "chatid": chatid}
+        self._attach_runner(chatid, chat_type)
+
+        led = self._ledger_opt()
+        try:
+            if led is None:
+                raise LedgerError("证据库不可用")
+            _, cwd = self._session_for(chatid, chat_type, userid)
+            # P1 前置：**这个目录的 hook 必须认识令牌**。旧副本不会校验
+            # `CC_TASK_ID` ⇒ 令牌机制静默失效（比报错危险）；没就绪就不开始。
+            okg, whyg = token_gate_configured(
+                cwd, getattr(self.runner, "sources", ""))
+            if not okg:
+                with self._job_lock:
+                    self._current.pop(slot, None)
+                    self._runners.pop(slot, None)
+                return False, ("❌ **令牌闸门未就绪，任务没有开始**（fail-closed）。\n"
+                               "> %s" % whyg)
+            # P2 前置：hook 还必须会写**动作流**。旧副本不写 ⇒ 稽核规则 1/3
+            # 看不到任何动作，报告会显示"pass"（其实是没有证据）。同样 fail-closed。
+            oka, whya = action_log_configured(
+                cwd, getattr(self.runner, "sources", ""))
+            if not oka:
+                with self._job_lock:
+                    self._current.pop(slot, None)
+                    self._runners.pop(slot, None)
+                return False, ("❌ **动作流未就绪，任务没有开始**（fail-closed）。\n"
+                               "> %s" % whya)
+            path = self._task_dir("tasks", task_id, "criteria.json")
+            criteria.dump(path, doc)          # 不合法的判据在这里也会被拦下
+            chash = criteria.criteria_hash(doc)
+            led.create_task(task_id, chatid, chat_type, userid, "contract",
+                            request, doc["request_sha256"],
+                            actor=self._actor_name(), cwd=cwd,
+                            scope=doc.get("scope"), budget=doc.get("budget"),
+                            action_class=(doc.get("action_class") or {}).get("max")
+                            or "reversible", status="created")
+            led.add_criteria(task_id, doc.get("items") or [])
+            if not led.freeze_criteria(task_id, chash,
+                                       frozen_by="human:%s" % userid):
+                raise LedgerError("冻结被拒绝（该任务已有冻结值）")
+            led.add_event(task_id, "criteria_frozen",
+                          {"hash": chash, "items": len(doc.get("items") or []),
+                           "path": path})
+            led.set_task_status(task_id, "running")
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[task] 冻结/记账失败 task=%s", task_id)
+            try:
+                if led is not None:
+                    led.set_task_status(task_id, "failed")
+            except Exception:                      # noqa: BLE001
+                pass
+            with self._job_lock:
+                self._current.pop(slot, None)
+                self._runners.pop(slot, None)
+            return False, ("❌ **证据库不可用 / 冻结失败，任务没有开始。**\n> %s" % e)
+
+        # 令牌（P1 §9.1）：冻结之后、入队之前签发。**签发失败就不跑**（fail-closed）——
+        # 没有令牌的执行端第一次工具调用就会被闸门拒绝，不如现在把原因说清楚。
+        tok = {}
+        try:
+            ac = (doc.get("action_class") or {}).get("max") or "reversible"
+            tok = scope_token.issue(self._root_dir(), task_id,
+                                    scope=doc.get("scope"),
+                                    action_classes=[ac],
+                                    ttl_sec=scope_token.DEFAULT_TTL)
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[task] 令牌签发失败 task=%s", task_id)
+            try:
+                led.set_task_status(task_id, "failed")
+            except Exception:                      # noqa: BLE001
+                pass
+            with self._job_lock:
+                self._current.pop(slot, None)
+                self._runners.pop(slot, None)
+            return False, ("❌ **任务令牌签发失败，任务没有开始**（fail-closed）。\n"
+                           "> %s" % e)
+        try:                                       # 留痕失败不该抹掉已经签发的令牌
+            led.add_event(task_id, "token_issued",
+                          {"token_file": tok["token_file"],
+                           "expiry": tok["expiry"], "epoch": tok["epoch"]})
+        except Exception as e:                     # noqa: BLE001
+            log.error("[ledger] token_issued 留痕失败：%s", e)
+
+        job = {"chatid": chatid, "chat_type": chat_type, "userid": userid,
+               "text": request, "msgid": "", "image_url": "", "image_aeskey": "",
+               "image_local": "", "image_total": 0, "image_ext": "",
+               "image_error": "", "req_id": "", "response_url": "",
+               "epoch": self._epoch_of(chatid, userid),
+               "task_id": task_id, "task_doc": doc,
+               "scope_token": tok.get("token_file", "")}
+        try:
+            self._q.put_nowait(job)
+        except queue.Full:
+            log.warning("[task] 入队失败（队列满），task=%s 置 failed", task_id)
+            with self._job_lock:
+                self._current.pop(slot, None)
+                self._runners.pop(slot, None)
+            try:
+                led.set_task_status(task_id, "failed")
+            except Exception:                      # noqa: BLE001
+                pass
+            try:                                    # 已签发的令牌不能留着
+                scope_token.revoke_task(self._root_dir(), task_id)
+            except Exception:                      # noqa: BLE001
+                pass
+            return False, "❌ 队列已满，任务没有开始（已记 failed）。"
+        n_manual = sum(1 for it in (doc.get("items") or [])
+                       if ((it.get("machine_check") or {}).get("kind") == "manual"))
+        log.info("[task] 冻结并启动 task=%s 判据=%d（manual=%d%s）", task_id,
+                 len(doc.get("items") or []), n_manual,
+                 "，跑完默认通过、有异议再 /verdict" if n_manual else "，不需要人工回填")
+        log.info("[token] 签发 task=%s expiry=%s epoch=%s",
+                 task_id, iso(tok.get("expiry")), tok.get("epoch"))
+        return True, ("✅ 判据已冻结（`%s`），开始执行。\n"
+                      "> 跑完会另发一条**判据回执**（结论由桥按冻结的判据算）。"
+                      % task_id)
+
+    @staticmethod
+    def _manual_ids(doc):
+        return {it.get("id") for it in (doc.get("items") or [])
+                if ((it.get("machine_check") or {}).get("kind") == "manual")}
+
+    def _run_audit(self, task_id, doc, results, cwd, res):
+        """跑一次稽核（只读）：动作流 + 子任务登记 + Agent 最终答复。"""
+        path = self._action_log_path(task_id)
+        actions = audit.load_actions(path) if path else []
+        kids = []
+        reg = self._children()
+        if reg is not None:
+            kids = reg.descendants(task_id)
+        answer = str((res or {}).get("text") or "")
+        return audit.run(task_id, doc, results, actions, kids, answer, cwd=cwd)
+
+    # -- P3 语义稽核（LLM）：只读、只报、不进高危通道 --
+
+    def _llm_audit_opts(self):
+        return (cfg("CC_AUDIT_LLM", "trigger"),
+                cfg("CC_AUDIT_LLM_SAMPLE", "0"),
+                cfg("CC_HERMES_EXE", ""),
+                cfg("CC_AUDIT_LLM_MODEL", ""),
+                cfg("CC_AUDIT_LLM_PROVIDER", ""),
+                cfg_int("CC_AUDIT_LLM_TIMEOUT", 120))
+
+    def _maybe_llm_audit(self, task_id, doc, results, report, res, cwd,
+                         chatid, chat_type):
+        """按触发条件决定要不要跑；**一律后台**，不拖慢回执。"""
+        mode, sample, exe, model, provider, timeout = self._llm_audit_opts()
+        if not audit_llm.should_run(mode, sample, report, results):
+            return
+        if not audit_llm.ready(exe):
+            if not getattr(self, "_llm_missing_logged", False):
+                self._llm_missing_logged = True
+                log.warning("[audit-llm] 找不到 hermes（%s）—— 语义稽核跳过；"
+                            "设 CC_HERMES_EXE 或 CC_AUDIT_LLM=off",
+                            exe or "<未配置>")
+            return
+        if not _llm_claim(task_id):
+            return
+        threading.Thread(target=self._llm_audit_worker,
+                         args=(task_id, doc, results, res, cwd, chatid, chat_type),
+                         daemon=True, name="llm-audit").start()
+
+    def _llm_audit_worker(self, task_id, doc, results, res, cwd, chatid,
+                          chat_type):
+        try:
+            led = self._ledger_opt()
+            request = ""
+            if led is not None:
+                request = (led.get_task(task_id) or {}).get("request_text") or ""
+            path = self._action_log_path(task_id)
+            actions = audit.load_actions(path) if path else []
+            answer = str((res or {}).get("text") or "")
+            mode, sample, exe, model, provider, timeout = self._llm_audit_opts()
+            out = audit_llm.review(
+                task_id, request, doc, results, actions, answer, cwd=cwd,
+                exe=exe, model=model, provider=provider, timeout=timeout)
+            if led is not None:
+                led.add_event(task_id, "llm_audit", out)
+            log.info("[audit-llm] task=%s verdict=%s findings=%d %dms%s",
+                     task_id, out.get("verdict"), len(out.get("findings") or []),
+                     out.get("duration_ms") or 0,
+                     "（%s）" % out["error"] if out.get("error") else "")
+            try:
+                self.plat_send_text(chatid, chat_type,
+                                    audit_llm.format_text(out, task_id))
+            except Exception as e:                 # noqa: BLE001
+                log.error("[audit-llm] 结果发不出去 task=%s：%s", task_id, e)
+        except Exception as e:                     # noqa: BLE001
+            log.error("[audit-llm] 语义稽核失败 task=%s：%s", task_id, e)
+        finally:
+            _llm_release(task_id)
+
+    def _llm_audit_ledger_worker(self, task_id, chatid, chat_type):
+        """`/audit --llm` 的后台执行：材料**全部从账本/动作流重建**。"""
+        try:
+            led = self._ledger_opt()
+            task = (led.get_task(task_id) or {}) if led is not None else {}
+            doc = {"items": led.get_criteria(task_id) if led is not None else []}
+            results = ([{"id": r["item_id"], "verdict": r["verdict"],
+                         "checker": r["checker"],
+                         "evidence_ref": r["evidence_ref"]}
+                        for r in led.latest_verdicts(task_id)]
+                       if led is not None else [])
+            answer = ""
+            if led is not None:
+                for e in reversed(led.get_events(task_id)):
+                    if e.get("type") != "final_answer":
+                        continue
+                    try:
+                        answer = json.loads(e.get("payload_json") or "{}").get("text") or ""
+                    except ValueError:
+                        answer = ""
+                    break
+            path = self._action_log_path(task_id)
+            actions = audit.load_actions(path) if path else []
+            mode, sample, exe, model, provider, timeout = self._llm_audit_opts()
+            out = audit_llm.review(
+                task_id, task.get("request_text") or "", doc, results, actions,
+                answer, cwd=task.get("cwd") or "", exe=exe, model=model,
+                provider=provider, timeout=timeout)
+            if led is not None:
+                led.add_event(task_id, "llm_audit", out)
+            log.info("[audit-llm] 手动 task=%s verdict=%s findings=%d",
+                     task_id, out.get("verdict"), len(out.get("findings") or []))
+            self.plat_send_text(chatid, chat_type,
+                                audit_llm.format_text(out, task_id))
+        except Exception as e:                     # noqa: BLE001
+            log.error("[audit-llm] 手动失败 task=%s：%s", task_id, e)
+            try:
+                self.plat_send_text(chatid, chat_type,
+                                    "❌ 语义稽核失败：%s: %s"
+                                    % (type(e).__name__, e))
+            except Exception:                      # noqa: BLE001
+                pass
+        finally:
+            _llm_release(task_id)
+
+    def _llm_audit_now(self, task_id, task, chatid=None, chat_type=None):
+        """`/audit --llm`：**后台**跑，免得占住回调线程（`/stop` 不能被它拖住）。"""
+        mode, sample, exe, model, provider, timeout = self._llm_audit_opts()
+        if not audit_llm.ready(exe):
+            return ("❌ 语义稽核要用 hermes，但没找到（%s）。\n"
+                    "> 改 `CC_HERMES_EXE`，或先确认 `hermes --version` 能跑。"
+                    % (exe or "<未配置>"))
+        if not _llm_claim(task_id):
+            return "⏳ 这个任务的语义稽核正在跑，等它出结果。"
+        threading.Thread(target=self._llm_audit_ledger_worker,
+                         args=(task_id, chatid, chat_type),
+                         daemon=True, name="llm-audit-manual").start()
+        return ("⏳ 已开始语义稽核（只读、无工具，约 10~60 秒）——"
+                "结果会**另发一条**，这条只是回执。")
+
+    def _task_finish(self, task_id, doc, res, cwd, chatid, chat_type):
+        """正式任务跑完：**桥**求值（不是 Agent 自评）⇒ 写账本 ⇒ 发回执。"""
+        # 令牌只在执行期间有效：进程已经退出，任何还活着的执行端下一步都该被拒。
+        _base = self._root_dir()
+        if _base:
+            try:
+                scope_token.revoke_task(_base, task_id)
+                log.info("[token] 吊销 task=%s（任务结束）", task_id)
+            except Exception as e:                 # noqa: BLE001
+                log.error("[token] 任务结束吊销失败 %s：%s", task_id, e)
+        led = self._ledger_opt()
+        status = task_flow.task_status_from_run(res)
+        results, err = [], ""
+        report = None                              # P2 稽核报告（只读、只报）
+        try:
+            if led is None:
+                raise LedgerError("证据库不可用")
+            results, evidence = criteria.evaluate(doc, base=cwd)
+            # HOTL「沉默即通过」：正常跑完的任务里 manual 判据默认视同通过，
+            # 但 checker 明确写 `assumed:bridge` —— 账本永远分得清人判的和默认的，
+            # 事后 `/verdict … fail` 追加一行即可覆盖。
+            # stopped / failed 的任务**不默认通过**：那本身就是该人看一眼的异常。
+            manual_ids = self._manual_ids(doc)
+            assume_manual = (status == "closed")
+            assumed_ids = []
+            for r in results:
+                assumed = bool(assume_manual and r.get("id") in manual_ids
+                               and r.get("verdict") == "unknown")
+                if assumed:
+                    r["verdict"] = "pass"
+                    r["assumed"] = True
+                    assumed_ids.append(r["id"])
+                led.add_verdict(task_id, r["id"], r["verdict"],
+                                r.get("evidence_ref"),
+                                checker="assumed:bridge" if assumed else "machine")
+            if assumed_ids:
+                led.add_event(task_id, "manual_assumed", {"items": assumed_ids})
+                log.info("[task] manual 默认通过 task=%s items=%s",
+                         task_id, ",".join(assumed_ids))
+            for e in evidence:
+                led.add_evidence(task_id, e["ref"], e["kind"], e.get("path"))
+            led.add_event(task_id, "evaluated", {"n": len(results), "status": status})
+            # P3 语义稽核要读**最终答复**。证据库在本地、hook 已把它硬 deny 给执行端；
+            # 存节选是为了 `/audit --llm` 事后也能复核（不是第二真源，只是证据）。
+            try:
+                ans = str((res or {}).get("text") or "")
+                led.add_event(task_id, "final_answer",
+                              {"chars": len(ans), "text": ans[:8000]})
+            except Exception as e:                 # noqa: BLE001
+                log.warning("[audit-llm] 最终答复没存上 task=%s：%s", task_id, e)
+            # P2 稽核：**只读、只报、不批**。证据是执行端的原始动作流，
+            # 不是协作 Agent 的转述（契约 §5.2）。稽核失败不能拖垮判据/收尾。
+            try:
+                report = self._run_audit(task_id, doc, results, cwd, res)
+                led.add_event(task_id, "audit_report", report)
+            except Exception as e:                 # noqa: BLE001
+                log.error("[audit] 稽核失败 task=%s：%s", task_id, e)
+                try:
+                    led.add_event(task_id, "audit_error",
+                                  {"error": "%s: %s" % (type(e).__name__, e)})
+                except Exception:                  # noqa: BLE001
+                    pass
+            led.close_task(task_id, status=status,
+                           export_dir=self._task_dir("exports"))
+        except Exception as e:                     # noqa: BLE001
+            log.error("[task] 求值/记账失败 task=%s：%s", task_id, e)
+            err = "%s: %s" % (type(e).__name__, e)
+
+        if err:
+            text = ("⚠️ 任务结束，但**判据求值没跑成** —— 不要把「跑完了」当成「已通过」。\n"
+                    "> %s" % err)
+        else:
+            note = ""
+            if status == "stopped":
+                note = "任务被停止；以下是**已经产生**的改动/产物上的判定。"
+            elif status == "failed":
+                note = "任务执行出错；以下是**已经产生**的改动/产物上的判定。"
+            text = task_flow.format_receipt_text(doc, results, task_id, note)
+        try:
+            self.plat_send_text(chatid, chat_type, text)
+        except Exception as e:                     # noqa: BLE001
+            log.error("[task] 判据回执发不出去 task=%s：%s", task_id, e)
+        # P2 分级推送：只把**高危**立刻推给人；中低危用 `/audit` 查（防告警疲劳）。
+        push = audit.format_push_text(report, task_id) if report else ""
+        if push:
+            try:
+                self.plat_send_text(chatid, chat_type, push)
+            except Exception as e:                 # noqa: BLE001
+                log.error("[audit] 高危推送失败 task=%s：%s", task_id, e)
+        # P3 语义稽核：**在后台跑**，绝不拖慢判据回执（一次要几十秒）。
+        # 默认 `trigger`：只在"确定性稽核不是 pass / 有判据 fail 或 unknown"时才跑；
+        # 正常跑完的任务默认不花这个钱（契约 §9.4）。
+        self._maybe_llm_audit(task_id, doc, results, report, res, cwd,
+                              chatid, chat_type)
+
+
+    # -- 人工判定回填（`/verdict`）：只给 `manual` 判据用 --
+
+    def _verdict_cmd(self, arg, chatid=None, chat_type=None, userid="",
+                     actor="", guard_chat=True):
+        """把一句人的判断写进账本。返回要回给用户的话。
+
+        **只允许 `manual`**：机器判据的结论只能由桥算 —— 人改它等于改尺子。
+        写入是 append-only：旧结论留在历史里，`latest_verdicts` 取最新一条。
+        """
+        led = self._ledger_opt()
+        if led is None:
+            return ("❌ 证据库不可用，**没法记录人工判定**。\n"
+                    "> 合同模式的意义就是证据；记不了就不假装记了。")
+        parts = (arg or "").split(None, 3)
+        if not parts:
+            return self._verdict_usage(led, chatid, chat_type)
+        if len(parts) < 3:
+            return "用法：`/verdict <task_id> <item_id> pass|fail [理由]`"
+        task_id, item_id, verdict = parts[0], parts[1], parts[2].lower()
+        reason = parts[3].strip() if len(parts) > 3 else ""
+        if verdict not in ("pass", "fail"):
+            return "❌ 结论只能是 `pass` 或 `fail`（判据不认「大概」「也许」）。"
+
+        task = led.get_task(task_id)
+        if not task:
+            return "❌ 账本里没有 `%s`（task_id 写全了吗？）" % task_id
+        if task.get("mode") != "contract":
+            return "❌ `%s` 不是合同任务，没有判据可判。" % task_id
+        if guard_chat and not self._same_chat(task, chatid, chat_type):
+            return ("❌ 这个任务不属于本会话 —— 判据结论只能在"
+                    "**发起它的那个会话**里给。")
+        if task.get("status") == "running":
+            return "⏳ 任务还在跑，跑完再判（判据要在**已有产物**上验）。"
+
+        items = led.get_criteria(task_id)
+        item = next((x for x in items if x.get("id") == item_id), None)
+        if item is None:
+            have = "、".join(x.get("id") or "?" for x in items) or "（无）"
+            return "❌ `%s` 里没有判据 `%s`（现有：%s）。" % (task_id, item_id, have)
+        kind = (item.get("machine_check") or {}).get("kind")
+        if kind != "manual":
+            return ("❌ `%s` 是**机器判据**（%s）—— 它的结论只能由桥算，"
+                    "人不能改。\n> 人工判定只适用于 `manual` 判据。" % (item_id, kind))
+
+        who = actor or ("human:%s" % (userid or "?"))
+        prev = next((r for r in led.latest_verdicts(task_id)
+                     if r["item_id"] == item_id), None) or {}
+        overrode_assumed = bool(prev and prev.get("verdict") == "pass"
+                                and str(prev.get("checker") or "").startswith("assumed"))
+        try:
+            led.add_verdict(task_id, item_id, verdict,
+                            "manual:%s#human" % item_id, checker=who)
+            led.add_intervention(task_id, who, "manual_verdict",
+                                 {"item_id": item_id, "verdict": verdict,
+                                  "reason": reason})
+            led.add_event(task_id, "human_verdict",
+                          {"item_id": item_id, "verdict": verdict, "by": who,
+                           "overrode_assumed": overrode_assumed})
+            rows = {r["item_id"]: r for r in led.latest_verdicts(task_id)}
+        except Exception as e:                     # noqa: BLE001
+            log.error("[task] 人工判定写入失败 task=%s item=%s：%s",
+                      task_id, item_id, e)
+            return ("❌ 写入账本失败：%s: %s —— **没有记录成功**。"
+                    % (type(e).__name__, e))
+
+        # 重导这一行的 JSONL：否则派生物里还是"待人工判定"的旧快照。
+        try:
+            led.export_jsonl(task_id, self._task_dir("exports"), replace=True)
+        except Exception as e:                     # noqa: BLE001
+            log.warning("[task] 人工判定后重导 JSONL 失败（DB 才是真源）：%s", e)
+
+        results = []
+        for it in items:
+            row = rows.get(it.get("id")) or {}
+            v = row.get("verdict") or "unknown"
+            results.append({
+                "id": it.get("id"), "title": it.get("title"),
+                "weight": it.get("weight"), "verdict": v,
+                "assumed": bool(v == "pass"
+                                and str(row.get("checker") or "").startswith("assumed")),
+            })
+        tally = task_flow.tally_required(results)
+        log.info("[task] 人工判定 task=%s item=%s verdict=%s by=%s assumed_override=%s",
+                 task_id, item_id, verdict, who, overrode_assumed)
+        return task_flow.format_verdict_ack(
+            task_id, item_id, verdict, item.get("title") or "", reason, tally,
+            overrode_assumed=overrode_assumed)
+
+    @staticmethod
+    def _same_chat(task, chatid, chat_type):
+        try:
+            return (str(task.get("chat_id")) == str(chatid)
+                    and int(task.get("chat_type")) == int(chat_type))
+        except (TypeError, ValueError):
+            return False
+
+    def _verdict_usage(self, led, chatid, chat_type, limit=5):
+        """没有参数时：列出本会话里还等着人判的 manual 判据。
+
+        正常跑完的任务里 manual **默认通过**（checker=`assumed:bridge`），
+        所以这里通常只会剩 stopped / failed 任务上还没人看的项；
+        默认通过的另列一段，方便想复查的人直接改判。
+        """
+        lines = ["用法：`/verdict <task_id> <item_id> pass|fail [理由]`"]
+        pending, assumed = [], []
+        try:
+            for t in led.list_tasks(limit=20):
+                if t.get("mode") != "contract":
+                    continue
+                if not self._same_chat(t, chatid, chat_type):
+                    continue
+                rows = {r["item_id"]: r for r in led.latest_verdicts(t["task_id"])}
+                for it in led.get_criteria(t["task_id"]):
+                    if (it.get("machine_check") or {}).get("kind") != "manual":
+                        continue
+                    row = rows.get(it.get("id")) or {}
+                    v = row.get("verdict") or "unknown"
+                    checker = str(row.get("checker") or "")
+                    if v in ("pass", "fail") and not checker.startswith("assumed"):
+                        continue                      # 人已经判过了
+                    entry = (t["task_id"], it)
+                    if v == "pass" and checker.startswith("assumed"):
+                        assumed.append(entry)
+                    else:
+                        pending.append(entry)
+        except Exception as e:                     # noqa: BLE001
+            log.error("[task] 列待判判据失败：%s", e)
+
+        def _line(tid, it):
+            q = (it.get("machine_check") or {}).get("question") or it.get("title")
+            return "· `%s` / `%s`：%s" % (tid, it.get("id"), q)
+
+        if pending:
+            lines += ["", "**还等着你判的判据：**"]
+            lines += [_line(tid, it) for tid, it in pending[:limit]]
+        else:
+            lines += ["", "（本会话没有待人工判定的判据。）"]
+        if assumed:
+            lines += ["",
+                      "**另有 %d 条已按「默认通过」记账**（未人工复核）——"
+                      "发现问题直接改判：" % len(assumed)]
+            lines += [_line(tid, it) for tid, it in assumed[:limit]]
+        lines.append("> 只有 `manual` 判据能人工回填；机器判据的结论只能由桥算。")
+        return "\n".join(lines)
+
+    def _audit_cmd(self, arg, chatid=None, chat_type=None):
+        """`/audit [--llm] [task_id]`：读稽核报告。**只读** —— 不改判据、不停任务。
+
+        `--llm` 追加跑一次**语义稽核**（会往证据库追加一条 `llm_audit` 事件）。
+        """
+        led = self._ledger_opt()
+        if led is None:
+            return "❌ 证据库不可用，看不了稽核报告。"
+        toks = (arg or "").split()
+        want_llm = "--llm" in toks
+        toks = [t for t in toks if t != "--llm"]
+        task_id = toks[0] if toks else ""
+        try:
+            if not task_id:
+                for t in led.list_tasks(limit=20):
+                    if (t.get("mode") == "contract"
+                            and self._same_chat(t, chatid, chat_type)):
+                        task_id = t["task_id"]
+                        break
+                if not task_id:
+                    return "本会话还没有合同任务，自然没有稽核报告。"
+            task = led.get_task(task_id)
+            if not task:
+                return "❌ 账本里没有 `%s`（task_id 写全了吗？）" % task_id
+            if not self._same_chat(task, chatid, chat_type):
+                return "❌ 这个任务不属于本会话。"
+            if want_llm:
+                return self._llm_audit_now(task_id, task, chatid, chat_type)
+            for e in reversed(led.get_events(task_id)):
+                if e.get("type") != "audit_report":
+                    continue
+                try:
+                    rep = json.loads(e.get("payload_json") or "{}")
+                except ValueError:
+                    rep = {}
+                return audit.format_report_text(rep, task_id)
+        except Exception as e:                     # noqa: BLE001
+            log.error("[audit] 读报告失败：%s", e)
+            return "❌ 读稽核报告时出错：%s: %s" % (type(e).__name__, e)
+        return ("`%s` 还没有稽核报告（旧版本跑的任务，或稽核没跑成）。\n"
+                "> 用 `/audit` 不带参数可以看本会话最近一个任务。" % task_id)
+
     def _handle_control(self, cmd, chatid, chat_type, userid, response_url):
         if cmd == "/new":
             self.store.clear_session(chatid, userid)
@@ -298,14 +1389,16 @@ class CoreMixin:
             self.plat_reply(response_url, "已开新会话：下一轮不会记得之前的内容。")
             return
         if cmd == "/stop":
-            # ⚠️ **先收口待审批，再杀进程。** 反过来的话中间有一个窗口：进程正在死、
-            # 而卡片仍然"有效"，用户点下去会**真的写进一条 allow**
-            # （2026-11-07 实测：/stop 之后 9 秒点「允许」，日志里出现 `决定=allow`）。
-            self._cancel_pending_approvals(chatid, chat_type, "用户 /stop")
-            killed, status = self._kill_job(chatid, chat_type)
-            log.info("[ctl] /stop 终止=%s 状态=%s chat=%s/%s", killed, status,
-                     chatid, chat_type)
-            self.plat_reply(response_url, self._stop_text(killed, status))
+            # v2.0.0 §5：`/stop` 和本地 `bridgectl stop` 走**同一条** `_stop_scope`。
+            # 回执里带清单：停了什么、哪个没停住。措辞规则见 `_stop_ack_text`。
+            # （里面仍然是"先收口待审批、再杀进程"，2026-11-07 那条不变量没变。）
+            ack = self._stop_scope(
+                {"kind": "session", "chat_id": chatid, "chat_type": chat_type},
+                actor="user:%s" % userid, why="用户 /stop")
+            log.info("[ctl] /stop verdict=%s 清单=%d 未停住=%d chat=%s/%s",
+                     ack["verdict"], len(ack["inventory"]),
+                     len(ack["not_stopped"]), chatid, chat_type)
+            self.plat_reply(response_url, self._stop_ack_text(ack))
             return
         if cmd == "/status":
             # 改成**卡片**：一眼能看，还带三个按钮（刷新 / 清上下文 / 停止）。
@@ -584,7 +1677,155 @@ class CoreMixin:
             "status": self._control_status,
             "platforms": self._control_platforms,
             "switch_platform": self._control_switch,
+            # v2.0.0 §5.5：本地兜底。**不经过平台** —— 平台断了也能停。
+            "stop_task": self._control_stop_task,
+            "stop_all": self._control_stop_all,
+            # 人工判定回填（只对 `manual` 判据）。
+            "verdict": self._control_verdict,
+            # P1：子任务登记（协作 Agent 派活必须先登记）。
+            "child_register": self._control_child_register,
+            "child_list": self._control_child_list,
+            "child_heartbeat": self._control_child_heartbeat,
         }
+
+    def _control_child_register(self, args, by):
+        """登记一个子任务，并给它签发独立令牌（subject = child_id）。
+
+        args：`{task_id, label?, kind?, host?, pid?, scope?, ttl_sec?, session?}`
+        返回的 `token_file` / `base` 要原样给执行端（它设
+        `CC_TASK_ID=<child_id>`、`CC_SCOPE_TOKEN_FILE=<token_file>`）。
+        """
+        args = args or {}
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            return (False, "缺少 `task_id`（它归属的父任务）。",
+                    None, {"children_supported": True})
+        reg = self._children()
+        if reg is None:
+            return False, "子任务登记表不可用（没有控制目录）。", None, {}
+        led = self._ledger_opt()
+        row = led.get_task(task_id) if led is not None else None
+        if led is not None and row is None:
+            return False, "账本里没有这个任务：%s" % task_id, None, {}
+        if row is not None and row.get("status") != "running":
+            return (False, "任务 %s 当前状态是 `%s`，不是在跑 —— 不登记子任务。"
+                    % (task_id, row.get("status")), None, {})
+        session = args.get("session") or {}
+        if row is not None and not session:
+            session = {"chat_id": row.get("chat_id"),
+                       "chat_type": row.get("chat_type")}
+        base = self._root_dir()
+        if not base:
+            return False, "没有令牌目录（没有控制目录）。", None, {}
+        try:
+            rec = reg.register(
+                task_id=task_id, parent_id=task_id, session=session,
+                label=str(args.get("label") or ""),
+                kind=str(args.get("kind") or "process"),
+                host=str(args.get("host") or "local"),
+                pid=args.get("pid"), scope=args.get("scope"),
+                ttl_sec=int(args.get("ttl_sec") or children_mod.DEFAULT_TTL))
+            tok = scope_token.issue(base, rec["child_id"],
+                                    scope=rec.get("scope"),
+                                    action_classes=["reversible"],
+                                    ttl_sec=scope_token.DEFAULT_TTL)
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[children] 登记失败")
+            return False, "❌ 子任务登记失败：%s: %s" % (type(e).__name__, e), None, {}
+        if led is not None:
+            try:
+                led.add_event(task_id, "child_registered",
+                              {"child_id": rec["child_id"],
+                               "parent_id": task_id,
+                               "pid": rec.get("pid"),
+                               "host": rec.get("host"),
+                               "label": rec.get("label")})
+            except Exception as e:                 # noqa: BLE001
+                log.error("[ledger] 子任务登记留痕失败：%s", e)
+        log.info("[children] 登记 task=%s child=%s pid=%s host=%s",
+                 task_id, rec["child_id"], rec.get("pid"), rec.get("host"))
+        text = ("✅ 已登记子任务 `%s`（父任务 `%s`，%s）。\n"
+                "> 令牌：`%s`\n"
+                "> 执行端需要设 `CC_TASK_ID=%s`、`CC_SCOPE_TOKEN_FILE=…`、"
+                "`CC_SCOPE_BASE=%s`。"
+                % (rec["child_id"], task_id, rec.get("label") or rec.get("kind"),
+                   tok["token_file"], rec["child_id"], base))
+        return True, text, None, {"child": rec, "token_file": tok["token_file"],
+                                  "base": base, "expires_at": tok["expiry"]}
+
+    def _control_child_list(self, args, by):
+        args = args or {}
+        reg = self._children()
+        if reg is None:
+            return False, "子任务登记表不可用（没有控制目录）。"
+        tid = str(args.get("task_id") or "").strip() or None
+        rows = reg.list(task_id=tid, include_stopped=bool(args.get("all")))
+        if not rows:
+            return True, "当前没有登记在跑的子任务。" + (
+                "（父任务 %s）" % tid if tid else ""), None, {"children": []}
+        lines = ["子任务 %d 个：" % len(rows)]
+        for r in rows:
+            lines.append("· %s [%s] %s pid=%s host=%s 父=%s"
+                         % (r["child_id"], r.get("status"),
+                            r.get("label") or "-", r.get("pid") or "-",
+                            r.get("host") or "-", r.get("parent_id") or "-"))
+        return True, "\n".join(lines), None, {"children": rows}
+
+    def _control_child_heartbeat(self, args, by):
+        args = args or {}
+        cid = str(args.get("child_id") or "").strip()
+        if not cid:
+            return False, "缺少 `child_id`。"
+        reg = self._children()
+        if reg is None:
+            return False, "子任务登记表不可用（没有控制目录）。"
+        try:
+            rec = reg.heartbeat(cid, int(args.get("ttl_sec") or 0))
+        except Exception as e:                     # noqa: BLE001
+            return False, "❌ %s" % e
+        return True, ("✅ 心跳已记：`%s`（新的过期时间 %s）"
+                      % (cid, iso(rec.get("expires_at")))), None, {"child": rec}
+
+    def _control_verdict(self, args, by):
+        args = args or {}
+        task_id = str(args.get("task_id") or "").strip()
+        item_id = str(args.get("item_id") or "").strip()
+        verdict = str(args.get("verdict") or "").strip()
+        reason = str(args.get("reason") or "").strip()
+        if not (task_id and item_id and verdict):
+            return False, ("缺少 `task_id` / `item_id` / `verdict`（pass|fail）")
+        text = self._verdict_cmd("%s %s %s %s" % (task_id, item_id, verdict, reason),
+                                 actor="control:%s" % (by or "?"),
+                                 guard_chat=False)
+        ok = not text.startswith("❌")
+        return ok, text, None, {"verdict_recorded": ok}
+
+    def _control_stop_task(self, args, by):
+        """`stop_task` 兼容两种范围：给了 `task_id` 就停任务级（含子任务），
+        否则停会话级。**参数优先级写死**：task_id 更窄，不会被宽的范围盖掉。"""
+        args = args or {}
+        tid = str(args.get("task_id") or "").strip()
+        if tid:
+            scope = {"kind": "task", "task_id": tid}
+            why = "本地 bridgectl stop --task"
+        else:
+            cid = str(args.get("chat_id") or "").strip()
+            if not cid:
+                return False, ("缺少 `chat_id` 或 `task_id`"
+                               "（例：{\"chat_id\":\"…\",\"chat_type\":2}）")
+            scope = {"kind": "session", "chat_id": cid,
+                     "chat_type": args.get("chat_type")}
+            why = "本地 bridgectl stop"
+        ack = self._stop_scope(scope, actor="control:%s" % (by or "?"), why=why)
+        return (ack["verdict"] in ("all_stopped", "nothing_running"),
+                self._stop_ack_text(ack), None, {"ack": ack})
+
+    def _control_stop_all(self, args, by):
+        ack = self._stop_scope(
+            {"kind": "global"}, actor="control:%s" % (by or "?"),
+            why="本地 bridgectl stop --all")
+        return (ack["verdict"] in ("all_stopped", "nothing_running"),
+                self._stop_ack_text(ack), None, {"ack": ack})
 
     def _control_platforms(self, args, by):
         sw = getattr(self, "platform_switcher", None)
@@ -933,8 +2174,15 @@ class CoreMixin:
                 # ⚠️ **这一行必须打日志**：它就是"卡片还在、点了一下却说已失效"的那个
                 # 静默分支 —— 记录被删掉了，而用户手上的卡片还留着按钮。
                 # 没有这行日志时，事后只能看到"未知或已过期"，不知道为什么。
-                log.warning("[approval] 请求文件已消失 ⇒ 忘掉 rid=%s（之后点这张卡会判为失效）",
-                            rid)
+                # 级别按"有没有处理过"分：resolved=True 是正常收尾（hook 自己删了文件），
+                # 一律 WARNING 会让每次正常审批都刷一条"看起来出错"的日志。
+                info = self._approvals.get(rid) or {}
+                line = ("[approval] 请求文件已消失 ⇒ 忘掉 rid=%s"
+                        "（之后点这张卡会判为失效）")
+                if info.get("resolved"):
+                    log.info(line, rid)
+                else:
+                    log.warning(line + " —— 且这条**没有处理过**", rid)
                 self._approvals.pop(rid, None)
             known = set(self._approvals)
         for rid in live - known:
@@ -1404,6 +2652,25 @@ class CoreMixin:
             runner = self._attach_runner(chatid, chat_type)
         runner.clear_stop()
 
+        # v2.0.0 账本：合同任务在冻结时已经写好行；普通消息写一行**轻账本**
+        # （前 200 字 + 全文 sha256）。轻账本 fail-open —— 记不了账也照常跑。
+        task_id = job.get("task_id") or ""
+        task_doc = job.get("task_doc")
+        light_id = ""
+        light_status = "failed"
+        light_led = self._ledger_opt()
+        if not task_id and light_led is not None:
+            try:
+                light_id = new_task_id()
+                light_led.create_task(
+                    light_id, chatid, chat_type, userid, "light",
+                    text[:LIGHT_TEXT_CLIP], criteria.sha256_text(text),
+                    actor=self._actor_name(), cwd=cwd, status="running")
+                light_led.add_event(light_id, "task_started")
+            except Exception as e:                 # noqa: BLE001
+                log.error("[ledger] 轻账本写不进去（%s）—— 任务照常跑", e)
+                light_id = ""
+
         # ack：流式首帧（`finish=false`），正文到点时用**同一个 id** 覆盖它。
         # ⚠️ 必须**在 worker 线程**发（要等回执），不能放在回调的读线程上。
         if st is not None:
@@ -1443,6 +2710,8 @@ class CoreMixin:
             latch = threading.Timer(knob("STREAM_LATCH_SEC"), _latch)
             latch.daemon = True
             latch.start()
+        keeper = None
+        task_closed = False
         try:
             cb = pump.update if pump else None
             # 审批环境变量只在开了审批时才传（没开就别给 runner 加无关参数）
@@ -1451,9 +2720,29 @@ class CoreMixin:
                 # 注入了审批环境 ≠ 真的会弹卡：hook 是挂在**这个 cwd** 的
                 # settings 里的。没有就当场报出来，别让它静默放行。
                 self._check_gate(cwd)
+            # v2.0.0：合同任务带 `CC_TASK_ID`（账本/闸门对账用）。
+            # **审批行为一点不变** —— 这里只是多传环境变量。
+            extra = dict(aenv or {})
+            if task_id:
+                extra["CC_TASK_ID"] = task_id
+                # P2 稽核的原始证据：hook / gate_wrap 把每次工具调用写进这个文件。
+                alog = self._action_log_path(task_id)
+                if alog:
+                    extra["CC_ACTION_LOG"] = alog
+                tok_file = job.get("scope_token") or ""
+                if tok_file:
+                    base = self._root_dir()
+                    extra["CC_SCOPE_TOKEN_FILE"] = tok_file
+                    extra["CC_SCOPE_BASE"] = base
+                    # 长任务续签：TTL 一半时改写同一个文件（原子替换）。
+                    # 撤销后 Keeper 会自己停 —— 续签不能复活已撤销的授权。
+                    keeper = scope_token.Keeper(base, task_id, log_fn=log.info).start()
+                else:
+                    log.error("[task] %s 没有令牌文件 —— 闸门会拒绝它的每次工具调用",
+                              task_id)
             kw = {"on_progress": cb}
-            if aenv:
-                kw["extra_env"] = aenv
+            if extra:
+                kw["extra_env"] = extra
             res = runner.run(text, session_id, cwd, **kw)
             note = ""
             # resume 失效（会话文件被清理/损坏）⇒ 新建并在回复里说明，不静默失忆。
@@ -1477,11 +2766,19 @@ class CoreMixin:
                     note = (f"> ⚠️ 上一轮的会话已失效，**但没有自动重跑**：{why}，"
                             "重跑可能造成重复副作用。\n"
                             "> 请先核实实际状态，再决定要不要重发。\n\n")
+            if keeper is not None:                 # 进程已退出，别再续签
+                keeper.stop()
+                keeper = None
             # ⚠️ 必须**在定稿之前**收口：否则迟到的进度帧会把答案盖掉
             if pump:
                 pump.close()
                 pump = None
+            light_status = task_flow.task_status_from_run(res)
             self._report(job, res, cwd, session_id, note, st)
+            # 合同任务：**桥**求值 + 发判据回执（放在正文之后，别抢正文的位置）。
+            if task_id and task_doc:
+                self._task_finish(task_id, task_doc, res, cwd, chatid, chat_type)
+                task_closed = True
         except Exception as e:
             # 这里兜住：否则 _worker 那个兜底会**另发一条**，用户就又是两个气泡了
             log.exception("[job] 任务异常: %s", e)
@@ -1493,6 +2790,16 @@ class CoreMixin:
                 log.error("[job] 报错回执也没发出去：%s: %s",
                           type(e2).__name__, e2)
         finally:
+            if keeper is not None:
+                keeper.stop()
+            # 合同任务没走到 `_task_finish`（异常 / 桥内部错误）也要吊销令牌：
+            # 否则执行端在任务已经死掉之后仍然持有有效授权。
+            _base = self._root_dir()
+            if task_id and not task_closed and _base:
+                try:
+                    scope_token.revoke_task(_base, task_id)
+                except Exception as e:             # noqa: BLE001
+                    log.error("[token] 任务异常收尾时吊销失败 %s：%s", task_id, e)
             if pump:
                 # 异常路径也必须收口，否则它会在 `_worker` 那条兜底推送之后继续发帧
                 pump.close()
@@ -1503,6 +2810,13 @@ class CoreMixin:
             with self._job_lock:
                 self._current.pop((chatid, chat_type), None)
                 self._runners.pop((chatid, chat_type), None)
+            # 轻账本收尾：**放在 finally**，异常/停止/超时都要关（否则永远 running）。
+            if light_id:
+                try:
+                    light_led.close_task(light_id, status=light_status,
+                                         export_dir=self._task_dir("exports"))
+                except Exception as e:             # noqa: BLE001
+                    log.error("[ledger] 轻账本收尾失败 %s：%s", light_id, e)
 
 
     def _report(self, job, res, cwd, session_id, note="", st=None):
@@ -1635,6 +2949,49 @@ class CoreMixin:
                 or lowered.startswith("/platform\t")):
             self._platform_async(text.strip()[len("/platform"):].strip(),
                                  chatid, chat_type, userid, response_url)
+            return
+        # `/verdict`：人工回填 `manual` 判据。只写账本，不切模型、不起任务。
+        if (lowered == "/verdict" or lowered.startswith("/verdict ")
+                or lowered.startswith("/verdict\t")):
+            self.plat_reply(response_url, self._verdict_cmd(
+                text.strip()[len("/verdict"):].strip(), chatid, chat_type, userid))
+            return
+        # `/audit`：看稽核报告（只读）。不带参数 ⇒ 本会话最近一个合同任务。
+        if (lowered == "/audit" or lowered.startswith("/audit ")
+                or lowered.startswith("/audit\t")):
+            self.plat_reply(response_url, self._audit_cmd(
+                text.strip()[len("/audit"):].strip(), chatid, chat_type))
+            return
+
+        # —— 合同模式（v2.0.0）：只在**这个会话真的有待确认草案**时拦 1/2/3 ——
+        # 过期自动作废（`_pending_get` 负责），否则一句普通的 "1" 会启动任务。
+        pend = self._pending_get((chatid, chat_type))
+        if pend is not None:
+            raw = text.strip()
+            if lowered == "1":
+                self._pending_pop((chatid, chat_type))
+                ok, msg = self._task_start(pend, chatid, chat_type, userid)
+                self.plat_reply(response_url, msg)
+                return
+            if lowered == "3":
+                self._pending_pop((chatid, chat_type))
+                self.plat_reply(response_url, self._task_cancel(pend, userid))
+                return
+            if lowered == "2" or lowered.startswith("2 ") \
+                    or lowered.startswith("2\t"):
+                # 「重拟 + 一句意见」：意见会带进下一版起草的 prompt。
+                comment = raw[1:].strip()
+                self._pending_pop((chatid, chat_type))
+                note = (pend.get("note") or "").strip()
+                note = (note + "\n" if note else "") + comment
+                self._task_async(pend["request"], chatid, chat_type, userid,
+                                 response_url, note=note)
+                return
+        # —— `/task`：进入合同模式（只起草判据，不直接执行） ——
+        if (lowered == "/task" or lowered.startswith("/task ")
+                or lowered.startswith("/task\t")):
+            self._task_async(text.strip()[len("/task"):].strip(),
+                             chatid, chat_type, userid, response_url)
             return
 
         # —— 普通任务：**本会话**忙就丢弃，别的会话在跑不影响 ——

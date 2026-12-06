@@ -1,8 +1,10 @@
-"""宿主基建：日志落盘与保留、单实例互斥量、防睡眠、任务计划程序自启。
+"""宿主基建：日志落盘与保留、单实例、防睡眠、开机自启。
 
-这些是"这个进程怎么活在 Windows 上"的事，与聊天平台无关，也与 Agent 内核无关。
+这些是"这个进程怎么活在这台机器上"的事，与聊天平台无关，也与 Agent 内核无关。
+Windows 用命名互斥量 / 任务计划程序；Linux 用 `flock` / systemd（见 `deploy/`）。
 """
 
+import errno
 import logging
 import os
 import re
@@ -164,10 +166,56 @@ def setup_logging(verbose=False):
 
 # ---------------- Phase 4：常驻化 ----------------
 _MUTEX_HANDLE = None
+_LOCK_FILE = None          # POSIX：flock 的持有者；必须活到进程退出
+
+
+def _acquire_flock(name):
+    """Linux/macOS 单实例：内核 `flock`，进程崩溃由内核自动释放，不留脏锁。
+
+    放 `$XDG_RUNTIME_DIR`（用户级、重启清空），不可写再退 `/tmp`。
+    拿不到锁 = 已有实例，返回 False；锁机制自己不可用时**放行**（宁可多开，别起不来）。
+    """
+    global _LOCK_FILE
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "_", name or "bridge")
+    last_err = None
+    for base in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir()):
+        if not base:
+            continue
+        path = os.path.join(base, safe + ".lock")
+        try:
+            f = open(path, "a+")
+        except OSError as e:
+            last_err = e
+            continue
+        try:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            f.close()
+            log.warning("[single] 没有 fcntl，跳过单实例保护")
+            return True
+        except OSError as e:
+            f.close()
+            if e.errno in (errno.EACCES, errno.EAGAIN):
+                return False
+            last_err = e
+            continue
+        try:
+            f.seek(0)
+            f.truncate()
+            f.write("%d\n" % os.getpid())
+            f.flush()
+        except OSError:
+            pass
+        _LOCK_FILE = f
+        log.info("[single] 已持有实例锁 %s", path)
+        return True
+    log.warning("[single] 实例锁不可用（%s），继续启动", last_err)
+    return True
 
 
 def acquire_single_instance(name=None):
-    """单实例保护：Windows 命名互斥量，进程退出由系统自动释放（不会留脏锁）。
+    """单实例保护：Windows 命名互斥量 / POSIX `flock`，进程退出自动释放（不留脏锁）。
 
     为什么必须有：自启 + 手动启动（或 `--send-test` 测试）同时跑 ⇒
     两条长连接、同一条消息回两遍、两个 claude 抢同一个 sqlite 和同一个仓库。
@@ -175,9 +223,9 @@ def acquire_single_instance(name=None):
     `name` 留空 = 用 `mutex_name()` 派生的名字（基名 + 平台 + `BRIDGE_INSTANCE`）。
     """
     global _MUTEX_HANDLE
-    if os.name != "nt":
-        return True
     name = name or mutex_name()
+    if os.name != "nt":
+        return _acquire_flock(name)
     try:
         import ctypes
         from ctypes import wintypes
@@ -325,8 +373,15 @@ def _schtasks(*args):
     return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
 
 
+_SYSTEMD_HINT = ("Linux 用 systemd，不用任务计划程序。"
+                 "在仓库根目录执行：sudo bash deploy/install-service.sh")
+
+
 def install_autostart():
     """装开机自启。⚠️ `schtasks /Create … /F` **会静默覆盖同名任务** —— 见 `task_name()`。"""
+    if os.name != "nt":
+        log.info("[autostart] %s", _SYSTEMD_HINT)
+        return False, _SYSTEMD_HINT
     problem = bridge_instance_problem()
     if problem:
         log.error("[autostart] %s —— 不装（装上去也分不清是哪一套桥）", problem)
@@ -341,6 +396,9 @@ def install_autostart():
 
 
 def uninstall_autostart():
+    if os.name != "nt":
+        log.info("[autostart] %s", _SYSTEMD_HINT)
+        return False, _SYSTEMD_HINT
     tn = task_name()
     rc, out, err = _schtasks("/Delete", "/TN", tn, "/F")
     log.info("[autostart] 卸载 %r rc=%s %s %s", tn, rc, out.replace("\n", " "), err)
@@ -348,6 +406,8 @@ def uninstall_autostart():
 
 
 def autostart_status():
+    if os.name != "nt":
+        return 1, _SYSTEMD_HINT
     tn = task_name()
     rc, out, err = _schtasks("/Query", "/TN", tn, "/FO", "LIST")
     return rc, (out or err)

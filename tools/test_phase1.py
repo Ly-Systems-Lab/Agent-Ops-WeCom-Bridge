@@ -1255,7 +1255,11 @@ def test_phase4():
 
     # --- 电源：线程活着才有效（状态挂在那个线程上）
     t = bridge.start_keep_awake()
-    check("电源线程在跑", t is not None and t.is_alive())
+    if os.name == "nt":
+        check("电源线程在跑", t is not None and t.is_alive())
+    else:
+        # Linux/macOS 上没有 SetThreadExecutionState；由系统电源策略负责，这里是 no-op。
+        check("电源：非 Windows 上是 no-op", t is None)
 
     # --- 看门狗：订阅后长时间收不到帧 ⇒ 主动断开
     class FakeRunner:
@@ -2255,6 +2259,51 @@ def test_image_messages():
         os.remove(saved_path)          # 别在系统临时目录里留测试垃圾
 
 
+def test_runtime():
+    """运行面：版本号 / POSIX 单实例 / POSIX 杀进程树。
+
+    Windows 上只验版本号；POSIX 专项在 Pi 上跑（同一份文件）。
+    """
+    print("\n== 运行面：版本号 / 单实例 / 杀进程树 ==")
+    v = bridge.read_version()
+    check("VERSION 读得到（不是 unknown）", v not in ("", "unknown"), v)
+
+    if os.name == "nt":
+        print("  （POSIX 专项跳过：当前是 Windows）")
+        return
+
+    # 单实例：同一个名字的第二把锁必须被拒
+    import host as host_mod
+    name = "agent-ops-selftest-lock"
+    if host_mod._LOCK_FILE is not None:
+        try:
+            host_mod._LOCK_FILE.close()
+        except Exception:
+            pass
+        host_mod._LOCK_FILE = None
+    check("POSIX 第一把锁拿得到", host_mod.acquire_single_instance(name) is True)
+    check("POSIX 第二把锁被拒", host_mod.acquire_single_instance(name) is False)
+    try:
+        if host_mod._LOCK_FILE is not None:
+            host_mod._LOCK_FILE.close()
+            host_mod._LOCK_FILE = None
+    except Exception:
+        pass
+
+    # 杀进程树：子进程 sleep 30，必须几秒内被杀掉（POSIX 走 SIGTERM→SIGKILL）
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                         start_new_session=True)
+    t0 = time.time()
+    ok = bridge._kill_tree(p.pid)
+    cost = time.time() - t0
+    check("POSIX 杀进程树成功", ok is True, f"{cost:.1f}s")
+    try:
+        p.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    check("POSIX 被杀的子进程真的退出", p.poll() is not None, f"rc={p.returncode}")
+
+
 def main():
     skip_llm = "--skip-llm" in sys.argv
     test_chunk()
@@ -2268,6 +2317,7 @@ def main():
     test_safety_defaults()
     test_card_events()
     test_phase4()
+    test_runtime()
     # 下面三个**都不调模型**（runner 用一个 python 小程序冒充子进程）⇒ 放在 skip 分支外
     test_tool_desc()
     test_stream_parse()

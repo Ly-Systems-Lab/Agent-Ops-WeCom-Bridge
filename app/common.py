@@ -19,6 +19,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGDIR = os.path.join(ROOT, "logs")
 DEFAULT_DB = os.path.join(ROOT, "data", "bridge.db")
 
+
+def read_version():
+    """读仓库根的 `VERSION`（发布版本号）。
+
+    为什么要它：同机/多地跑着不同版本的节点时，日志长得一模一样 ——
+    "这台到底是哪版"只能靠猜。启动时打一行，事后一眼能对。
+    读不到就返回 `unknown`：版本号缺失不该让桥起不来。
+    """
+    try:
+        with open(os.path.join(ROOT, "VERSION"), encoding="utf-8") as f:
+            return f.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
 # 流式消息（aibot_respond_msg + stream.id）：让「收到，处理中…」和正文**共用一个气泡**。
 # 两条硬约束来自官方文档 path/101463（原文已核对）：
 #   · 从首帧起 **10 分钟**内必须 finish=true，否则平台自动结束、消息不再可更新；

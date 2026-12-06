@@ -7,6 +7,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -289,13 +290,18 @@ class Runner:
         if extra_env:
             env.update(extra_env)
         try:
-            # CREATE_NO_WINDOW: 桥常驻后别让子进程弹黑框
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            p = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            # CREATE_NO_WINDOW: 桥常驻后别让子进程弹黑框。
+            # POSIX：start_new_session ⇒ 子进程自己当进程组组长，
+            # `/stop` 才能按组杀，不会漏掉 claude 拉起的孙进程（见 `_kill_tree`）。
+            popen_kw = dict(
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                errors="replace", cwd=cwd, env=env,
-                creationflags=flags)
+                errors="replace", cwd=cwd, env=env)
+            if os.name == "nt":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                popen_kw["start_new_session"] = True
+            p = subprocess.Popen(cmd, **popen_kw)
         except FileNotFoundError as e:
             return {"ok": False, "fatal": True,
                     "text": f"找不到 claude 可执行文件：{self.exe}\n{e}"}
@@ -591,6 +597,103 @@ def approval_configured(cc_cwd, sources):
                    f"PreToolUse hook")
 
 
+def approval_hook_path(cc_cwd, sources):
+    """从 settings 里把 `approval_hook.py` 的实际路径解析出来（尽力，返回 "" 表示没找到）。
+
+    只做一件事：把 `python "$CLAUDE_PROJECT_DIR/tools/approval_hook.py"` 里的
+    路径取出来。**不执行它** —— 那是 `approval_selfcheck` 的活。
+    """
+    srcs = [s.strip() for s in (sources or "").split(",") if s.strip()]
+    if srcs and "project" not in srcs:
+        return ""
+    d = os.path.join(cc_cwd, ".claude")
+    for name in ("settings.json", "settings.local.json"):
+        p = os.path.join(d, name)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:                          # noqa: BLE001
+            continue
+        for group in ((data.get("hooks") or {}).get("PreToolUse") or []):
+            for item in (group.get("hooks") or []):
+                cmd = str(item.get("command") or "")
+                m = re.search(r"""(["'])(.+?approval_hook\.py)\1""", cmd)
+                if not m:
+                    m = re.search(r"(\S*approval_hook\.py)", cmd)
+                if not m:
+                    continue
+                raw = m.group(2) if m.lastindex and m.lastindex >= 2 else m.group(1)
+                raw = raw.replace("${CLAUDE_PROJECT_DIR}", cc_cwd)
+                raw = raw.replace("$CLAUDE_PROJECT_DIR", cc_cwd)
+                if not os.path.isabs(raw):
+                    raw = os.path.join(cc_cwd, raw)
+                return os.path.normpath(raw)
+    return ""
+
+
+def token_gate_configured(cc_cwd, sources):
+    """合同任务的**前置**：目标目录的 hook 真的认识 scope token 吗？
+
+    为什么必须查（2026-12-03）：hook 是**按目录**从 `<cwd>/.claude/settings.json`
+    拉起的，而别的项目里的 `approval_hook.py` 可能是一份**旧副本**。旧副本不认识
+    `CC_TASK_ID`，于是令牌机制在那条路上**静默失效** —— 看起来跑得很好，
+    实际上没有任何"漏网者拦截"。这比报错危险得多。
+
+    判据（静态，够用）：
+      ① 能解析出 hook 脚本路径；
+      ② 脚本里有 `scope_gate_reason`（新版本才有）；
+      ③ 它旁边有 `scope_token.py`（本仓 `<root>/app/core/` 或 hook 同目录）。
+    """
+    hook = approval_hook_path(cc_cwd, sources)
+    if not hook:
+        return False, "没能在 .claude/settings*.json 里解析出 approval_hook.py 的路径"
+    if not os.path.isfile(hook):
+        return False, "hook 脚本不存在：%s" % hook
+    try:
+        with open(hook, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except OSError as e:
+        return False, "hook 读不出来：%s" % e
+    if "scope_gate_reason" not in src:
+        return False, ("这个目录的 hook 是**旧副本**（不认识 scope token）：%s\n"
+                       "> 它不会校验令牌 ⇒ 把最新的 tools/approval_hook.py 同步过去"
+                       "（连同 tools/scope_token.py）。" % hook)
+    hd = os.path.dirname(hook)
+    root = os.path.dirname(hd)
+    cands = [os.path.join(root, "app", "core", "scope_token.py"),
+             os.path.join(hd, "scope_token.py")]
+    if not any(os.path.isfile(p) for p in cands):
+        return False, ("hook 旁边没有 scope_token.py（两条候选都不存在）：\n"
+                       "> %s\n> %s" % tuple(cands))
+    return True, hook
+
+
+def action_log_configured(cc_cwd, sources):
+    """合同任务的**P2 前置**：目标目录的 hook 会写动作流吗（`CC_ACTION_LOG`）？
+
+    和 `token_gate_configured` 同一个理由（2026-12-04）：hook 是按目录拉起的，
+    旧副本不写动作流 ⇒ 稽核规则 1/3 **静默看不见任何动作**，报告会是
+    `pass` 而不是"没证据"。宁可拒绝启动，也不让稽核假装干净。
+    """
+    hook = approval_hook_path(cc_cwd, sources)
+    if not hook:
+        return False, "没能在 .claude/settings*.json 里解析出 approval_hook.py 的路径"
+    if not os.path.isfile(hook):
+        return False, "hook 脚本不存在：%s" % hook
+    try:
+        with open(hook, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except OSError as e:
+        return False, "hook 读不出来：%s" % e
+    if "CC_ACTION_LOG" not in src:
+        return False, ("这个目录的 hook 是**旧副本**（不写动作流）：%s\n"
+                       "> 稽核会看不见越界与未登记子 Agent。把最新的 "
+                       "tools/approval_hook.py 同步过去。" % hook)
+    return True, hook
+
+
 def approval_selfcheck(cc_cwd, approval_dir, wait_sec=3.0):
     """运行时自检：确认**那条 hook 脚本真的跑得起来**。
 
@@ -663,13 +766,109 @@ def approval_selfcheck(cc_cwd, approval_dir, wait_sec=3.0):
     return True, "ok"
 
 
-def _kill_tree(pid):
-    """Windows 上必须杀进程树 —— Claude 会拉起子进程。
+def _pid_alive(pid):
+    """进程还活着吗？拿不准时返回 True（宁可多等，别误报"已清理"）。
 
-    ⚠️ **要看返回码**：`taskkill` 失败（进程已换主、权限不足、PID 被复用）时
-    它只往 stderr 说话、退出码非 0，早先这里把结果整个吞掉了。
-    返回 True = 命令自报成功（**不等于进程已退出**，那要 `p.poll()` 复核）。
+    ⚠️ Linux 上**必须把僵尸算死**：子进程被 SIGTERM 后、父进程 `wait()` 之前是
+    僵尸（`/proc/<pid>/stat` 的状态位是 `Z`），`os.kill(pid, 0)` 照样成功。
+    只看 kill(0) 会把"已经死了"误判成"杀不掉"，白等满 5 秒还会刷一条假警告。
     """
+    try:
+        n = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
+        return False
+    if os.path.isdir("/proc"):
+        try:
+            with open("/proc/%d/stat" % n, encoding="ascii", errors="replace") as f:
+                data = f.read()
+            r = data.rfind(")")
+            state = data[r + 2:r + 3] if r >= 0 and len(data) > r + 3 else ""
+            if state in ("Z", "X"):
+                return False
+        except FileNotFoundError:
+            return False           # Linux 上 /proc/<pid> 不在 = 进程已退出
+        except OSError:
+            pass                   # 读不了 ⇒ 退回 kill(0)
+    try:
+        os.kill(n, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:                              # noqa: BLE001
+        return True
+
+
+def _kill_tree_posix(pid):
+    """POSIX：先 SIGTERM 整个进程组，3 秒不退再 SIGKILL，最后复核。
+
+    为什么要按组：claude 会拉起 shell/子进程；只杀父进程会留孤儿，
+    而 `/stop` 的语义是"停住这件事"，不是"父进程没了"。
+    ⚠️ 只有**它自己是组长**时才 killpg：否则 getpgid 可能返回桥自己的进程组，
+    一发信号把桥也带走（`Popen(..., start_new_session=True)` 保证它是组长）。
+    """
+    try:
+        n = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
+        return False
+    try:
+        pgid = os.getpgid(n)
+    except ProcessLookupError:
+        log.info("[kill] 进程已退出 pid=%s", n)
+        return True
+    except Exception as e:                         # noqa: BLE001
+        log.warning("[kill] 取进程组失败 pid=%s: %s", n, e)
+        pgid = None
+
+    def _send(sig):
+        try:
+            if pgid == n:
+                os.killpg(pgid, sig)
+            else:
+                os.kill(n, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except Exception as e:                     # noqa: BLE001
+            log.warning("[kill] 发信号 %s 失败 pid=%s: %s", sig, n, e)
+            return False
+
+    if not _send(signal.SIGTERM):
+        return not _pid_alive(n)
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        if not _pid_alive(n):
+            log.info("[kill] 已终止进程树 pid=%s（SIGTERM）", n)
+            return True
+        time.sleep(0.1)
+    # SIGTERM 不理会 ⇒ 升级 SIGKILL
+    log.warning("[kill] pid=%s 3 秒内未退出，升级 SIGKILL", n)
+    if not _send(signal.SIGKILL):
+        return not _pid_alive(n)
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        if not _pid_alive(n):
+            log.info("[kill] 已终止进程树 pid=%s（SIGKILL）", n)
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _kill_tree(pid):
+    """杀**进程树** —— Claude 会拉起子进程，只杀父进程会留孤儿。
+
+    Windows 用 `taskkill /T /F`；POSIX 用进程组信号（见 `_kill_tree_posix`）。
+    ⚠️ **要看结果**：`taskkill` 失败（进程已换主、权限不足、PID 被复用）时
+    它只往 stderr 说话、退出码非 0，早先这里把结果整个吞掉了。
+    返回 True = 命令自报成功 / 已确认退出（**不等于一定已退出**，调用方仍要 `p.poll()` 复核）。
+    """
+    if os.name != "nt":
+        return _kill_tree_posix(pid)
     try:
         r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                            capture_output=True, timeout=20)

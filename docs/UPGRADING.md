@@ -106,6 +106,26 @@ v1.0.0 之前那几条是补记的 —— 格式一致，但当时并不全。
 
 ## 七、版本记录
 
+### 2026-12-06 · **v2.0.0**（HOTL：合同模式 + 账本）
+
+**范围：控制面这一个仓。** v2 对 v1.0.0 是**叠加式**变更：
+不带 `/task` 的普通消息行为不变，合同模式是显式触发（opt-in），**没有强制迁移**；
+新增的 `.env` 键全部有默认值，不填即保持 v1 行为。
+
+**不在这一版**：跨设备任务信封（MQTT）、OpenCode harness、`/mode` —— 都排在 v2.1.0。
+
+| 区 | 文件 | 能否整份替换 | 你要动脑的地方 |
+|---|---|---|---|
+| **合同 / 账本** | `app/core/{criteria,task_flow,ledger,children,scope_token,audit,audit_llm}.py`（新增） | ✅ | 新文件，不冲突 |
+| **内核** | `app/core/bridge_core.py`、`control.py`、`runner.py`、`app/bridge.py`、`common.py` | ⚠️ **需看** | 你改过 `bridge_core` / `runner` 的话，先 diff 再合 |
+| **闸门** | `tools/approval_hook.py`（令牌闸门 + 动作流）、`gate_wrap.py` | ⚠️ **需看** | 自己加过命令白名单的，只挑你那条之外的 hunk 合 |
+| **宿主 / 部署** | `app/host.py`、`deploy/**`、`VERSION` | ✅ | Linux 用 `systemd`（`deploy/install-service.sh`）；Windows 行为不变 |
+| **平台层** | `app/platforms/wecom/render.py` | ✅ | 只改了状态卡文案来源，可整份替换 |
+| **文档 / 样例** | `.env.example`、`docs/UPGRADING.md` | ✅ | 新增 P3 配置段（有默认值） |
+| **测试** | `tools/test_*.py`（8 个新增） | ❌ **通常不抄** | 绑定本仓内部 API，抄过去跑不通 |
+
+**回退**：`git checkout v1.0.0`。不填新增配置即保持 v1 行为。
+
 ### 2026-11-17 · **v1.0.0**（第一个发布 tag）
 
 **范围：控制面这一个仓。** 数据面是另一个仓、另一套版本号，两边的稳定点互不构成对方的前置条件。

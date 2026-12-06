@@ -4,6 +4,15 @@
     python -X utf8 tools/bridgectl.py status
     python -X utf8 tools/bridgectl.py platforms
     python -X utf8 tools/bridgectl.py switch feishu
+    python -X utf8 tools/bridgectl.py stop --session <chat_id> [--chat-type 1|2]
+    python -X utf8 tools/bridgectl.py stop --task <task_id>   # 任务 + 全部子任务
+    python -X utf8 tools/bridgectl.py stop --all        # 急停的本地兜底
+    python -X utf8 tools/bridgectl.py verdict --task <task_id> --item c2 \
+        --verdict pass ["--reason ..."]                 # 回填 manual 判据
+    python -X utf8 tools/bridgectl.py child register --task <task_id> \
+        [--pid N] [--label "…"] [--kind process|agent] [--ttl 1800]
+    python -X utf8 tools/bridgectl.py child list [--task <task_id>] [--include-stopped]
+    python -X utf8 tools/bridgectl.py child heartbeat --child-id <ch-…> [--ttl 1800]
 
 **它是控制目录协议（`app/core/control.py`）的一个客户端**，不是另一套机制：
 往 `data/control/inbox/` 投一个 JSON，等桥往 `done/` 写回执。
@@ -75,13 +84,35 @@ def _local_status():
 def main():
     ap = argparse.ArgumentParser(description="用文件跟本机的桥说话")
     ap.add_argument("cmd", nargs="?", default="status",
-                    choices=["status", "platforms", "switch"],
-                    help="status / platforms / switch")
+                    choices=["status", "platforms", "switch", "stop", "verdict",
+                             "child"],
+                    help="status / platforms / switch / stop / verdict / child")
     ap.add_argument("to", nargs="?", default="",
                     help="switch 的目标平台（wecom / feishu / slack）")
+    # v2.0.0 本地急停（不经过平台）：停止是**安全路径**，参数宁可宽松。
+    ap.add_argument("--session", default="",
+                    help="stop 的会话 chat_id（群 chatid；单聊就是 userid）")
+    ap.add_argument("--chat-type", type=int, choices=[1, 2], default=None,
+                    help="1=单聊 2=群聊；不给就两种都停")
+    ap.add_argument("--all", action="store_true", help="stop：停所有会话")
     ap.add_argument("--wait", type=float, default=0,
                     help="等回执的秒数（默认 status 5 秒、switch 10 秒）")
     ap.add_argument("--by", default="", help="谁发起的（写进日志与回执）")
+    # verdict：人工回填 `manual` 判据（机器判据仍然只能由桥算）。
+    ap.add_argument("--task", default="", help="verdict：task_id")
+    ap.add_argument("--item", default="", help="verdict：判据 id（如 c2）")
+    ap.add_argument("--verdict", default="", choices=["", "pass", "fail"],
+                    help="verdict：人工结论")
+    ap.add_argument("--reason", default="", help="verdict：一句话理由（会留在账本里）")
+    # child：子任务登记（P1）。协作 Agent 派活必须先在这里登记，急停才停得到。
+    ap.add_argument("--pid", type=int, default=None, help="child register：本地进程号")
+    ap.add_argument("--label", default="", help="child register：人看的名字")
+    ap.add_argument("--kind", default="process", choices=["process", "agent"],
+                    help="child register：process / agent")
+    ap.add_argument("--ttl", type=int, default=0, help="child：心跳有效期（秒）")
+    ap.add_argument("--child-id", default="", help="child heartbeat：子任务 id")
+    ap.add_argument("--include-stopped", action="store_true",
+                    help="child list：连已停的一起看")
     ap.add_argument("--json", action="store_true", help="机器可读输出")
     args = ap.parse_args()
 
@@ -115,6 +146,98 @@ def main():
             return 3
         print(text)
         return 0
+
+    if args.cmd == "stop":
+        if args.all:
+            payload, cmd = {}, "stop_all"
+        elif args.task:
+            payload, cmd = {"task_id": args.task}, "stop_task"
+        elif args.session:
+            payload = {"chat_id": args.session}
+            if args.chat_type is not None:
+                payload["chat_type"] = args.chat_type
+            cmd = "stop_task"
+        else:
+            print("用法：\n"
+                  "  bridgectl.py stop --session <chat_id> [--chat-type 1|2]\n"
+                  "  bridgectl.py stop --task <task_id>\n"
+                  "  bridgectl.py stop --all")
+            return 2
+        # 整体 ack 的设计上限是 10 秒（P0 §5.6），留 2 秒余量。
+        wait = args.wait or 12
+        cid, done = submit(control_dir(ROOT), cmd, payload,
+                           by=args.by or f"cli:{os.environ.get('USERNAME') or 'user'}",
+                           wait=wait)
+        if done is None:
+            print("桥没有在规定时间内回执 —— **停止结果未知**（不代表没停）。\n"
+                  "别重复投递；先跑 `bridgectl.py status` 看它还在不在。")
+            return 3
+        if args.json:
+            print(json.dumps(done, ensure_ascii=False, indent=2))
+        else:
+            print(done.get("text") or "")
+            ack = done.get("ack") or {}
+            if ack.get("verdict") not in (None, "all_stopped", "nothing_running"):
+                print("\n（verdict=%s，不是「全部已停」—— 请按上面的清单处理。）"
+                      % ack.get("verdict"))
+        return 0 if done.get("ok") else 1
+
+    if args.cmd == "child":
+        action = (args.to or "list").strip().lower()
+        if action == "register":
+            if not args.task:
+                print("用法：bridgectl.py child register --task <task_id> "
+                      "[--pid N] [--label \"…\"] [--kind process|agent] [--ttl 1800]")
+                return 2
+            payload = {"task_id": args.task, "label": args.label,
+                       "kind": args.kind, "pid": args.pid, "ttl_sec": args.ttl}
+            cmd = "child_register"
+        elif action == "heartbeat":
+            if not args.child_id:
+                print("用法：bridgectl.py child heartbeat --child-id <ch-…> [--ttl 1800]")
+                return 2
+            payload = {"child_id": args.child_id, "ttl_sec": args.ttl}
+            cmd = "child_heartbeat"
+        elif action == "list":
+            payload = {"task_id": args.task, "all": args.include_stopped}
+            cmd = "child_list"
+        else:
+            print("未知 child 动作：%s（register / list / heartbeat）" % action)
+            return 2
+        wait = args.wait or 10
+        cid, done = submit(control_dir(ROOT), cmd, payload,
+                           by=args.by or f"cli:{os.environ.get('USERNAME') or 'user'}",
+                           wait=wait)
+        if done is None:
+            print("桥没有在规定时间内回执 —— **结果未知**（不代表没登记 / 没生效）。")
+            return 3
+        if args.json:
+            print(json.dumps(done, ensure_ascii=False, indent=2))
+        else:
+            print(done.get("text") or "")
+        return 0 if done.get("ok") else 1
+
+    if args.cmd == "verdict":
+        if not (args.task and args.item and args.verdict):
+            print("用法：\n"
+                  "  bridgectl.py verdict --task <task_id> --item c2 "
+                  "--verdict pass|fail [--reason \"...\"]")
+            return 2
+        wait = args.wait or 10
+        payload = {"task_id": args.task, "item_id": args.item,
+                   "verdict": args.verdict, "reason": args.reason}
+        cid, done = submit(control_dir(ROOT), "verdict", payload,
+                           by=args.by or f"cli:{os.environ.get('USERNAME') or 'user'}",
+                           wait=wait)
+        if done is None:
+            print("桥没有在规定时间内回执 —— **判定结果未知**（不代表没记上）。\n"
+                  "别重复投递；先跑 `bridgectl.py status` 看它还在不在。")
+            return 3
+        if args.json:
+            print(json.dumps(done, ensure_ascii=False, indent=2))
+        else:
+            print(done.get("text") or "")
+        return 0 if done.get("ok") else 1
 
     # switch
     if not args.to:

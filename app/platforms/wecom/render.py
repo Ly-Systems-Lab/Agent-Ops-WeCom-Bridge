@@ -38,8 +38,10 @@ class WeComRenderMixin:
             "source": {"desc": "Agent-Ops-WeCom-Bridge"},
             # 标题用**群里的机器人名**（`WECOM_BOT_NAME`），不硬编码项目名 ——
             # 卡片上写一个群里不存在的名字比不写更糟。
+            # 不硬编码「Claude Code」：换 harness（OpenCode 等）时由 `agent_label`
+            # 决定；没设就保持老文案，v2.0.0 的行为不变。
             "main_title": {"title": f"{self.bot_name} · 状态",
-                           "desc": "企微 ⇄ 本机 Claude Code"},
+                           "desc": f"企微 ⇄ 本机 {getattr(self, 'agent_label', 'Claude Code')}"},
             "horizontal_content_list": _cap_rows(
                 [{"keyname": k, "value": v}
                  for k, v in self._status_pairs(chatid, chat_type, userid)], "/status"),

@@ -54,8 +54,79 @@ except Exception:
 # 只读工具直接放行：一条长任务可能读十几次文件，全问会把 30 条/分钟打满，
 # 而且每次工具调用都要起一个新进程、等一次人工点击，完全不可用。
 DEFAULT_ALLOW = "Read,Grep,Glob,TodoWrite"
+# 合同起草（v2.0.0 P0，`CC_PLAN_ONLY=1`）：**只**放行这几个只读工具。
+# 白名单而不是黑名单 —— 新工具默认拒绝（fail-closed）。
+PLAN_ONLY_ALLOW = frozenset({"Read", "Grep", "Glob", "WebFetch", "WebSearch"})
 DEADLINE_SEC = 120          # hook 自己等多久（harness 那边给 300，必须比这个大）
 SEEN_WAIT_SEC = 10          # 等桥"我看到了"的上限：桥没在跑就别干等两分钟
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# scope token 的拒绝理由（P1）。**不含令牌内容、不含路径** —— 理由只说明
+# "哪一类校验没过"，不给被拦的一方拼出绕过线索。
+SCOPE_DENY_REASON = "这一次调用的任务令牌无效（%s）⇒ 拒绝执行。"
+_SCOPE_MOD = None
+_SCOPE_TRIED = False
+
+
+def _scope_module():
+    """加载 `scope_token`：本仓 `<root>/app/core/` 优先，其次 hook 旁边的副本。
+
+    为什么要两份候选：hook 会被**整份复制**到别的项目（例如 P4 仓的
+    `tools/approval_hook.py`），那边没有 `app/core/`。复制时把 `scope_token.py`
+    一起放成兄弟文件即可 —— 它只依赖标准库，任何 Python 3 都跑得起来。
+
+    ⚠️ 加载失败**不是放行**：`scope_gate_reason()` 会把它变成拒绝。
+    """
+    global _SCOPE_MOD, _SCOPE_TRIED
+    if _SCOPE_TRIED:
+        return _SCOPE_MOD
+    _SCOPE_TRIED = True
+    cands = [os.path.join(os.path.dirname(HERE), "app", "core", "scope_token.py"),
+             os.path.join(HERE, "scope_token.py")]
+    for p in cands:
+        if not os.path.isfile(p):
+            continue
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("cc_scope_token", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SCOPE_MOD = mod
+            return mod
+        except Exception as e:                     # noqa: BLE001
+            _SCOPE_MOD = ("load_error", p, "%s: %s" % (type(e).__name__, e))
+            return _SCOPE_MOD
+    _SCOPE_MOD = ("missing", "", "")
+    return _SCOPE_MOD
+
+
+def scope_gate_reason(env=None):
+    """合同任务的令牌闸门。返回 "" = 放行，否则是给人/模型的拒绝理由。
+
+    **只在 `CC_TASK_ID` 存在时生效**：普通聊天、非合同任务一点不受影响。
+
+    ⚠️ 这是 P1 的"漏网者拦截"：执行端在别的会话 / 杀进程没杀到，它下一次
+       工具调用或 CLI 调用都会走到这里；令牌被撤销（`/stop`、任务结束）后，
+       第一次尝试就会被拒，而不是等下一次人工发现。
+    """
+    e = os.environ if env is None else env
+    tid = str(e.get("CC_TASK_ID") or "").strip()
+    if not tid:
+        return ""
+    mod = _scope_module()
+    if isinstance(mod, tuple):
+        why = {"missing": "闸门里没有 scope_token.py",
+               "load_error": "scope_token.py 加载失败：%s" % (mod[2],)}.get(mod[0], "")
+        return SCOPE_DENY_REASON % why
+    try:
+        r = mod.verify_from_env(e)
+    except Exception as ex:                        # noqa: BLE001
+        return SCOPE_DENY_REASON % ("校验异常：%s: %s"
+                                    % (type(ex).__name__, ex))
+    if not r.get("ok"):
+        return SCOPE_DENY_REASON % (r.get("reason") or "unknown")
+    return ""
 
 
 # ============================================================
@@ -277,9 +348,18 @@ _HOME_STORES = (".dws", ".lark-cli",         # 用户主目录下的 CLI 数据�
 #       和**对话全文**（跨会话可读 ⇒ 等于泄漏别人的聊天）。
 #   `.ssh/` —— 私钥。
 _HOME_SECRETS = (".claude", ".claude.json", ".ssh")
-# 本仓自己的 CLI 凭据。**写成正斜杠**：下面要同时生成 `/` 与 `\` 两种形态去比对，
+# 本仓自己的 CLI 凭据 + **v2.0.0 的证据库**。
+# **写成正斜杠**：下面要同时生成 `/` 与 `\` 两种形态去比对，
 # 用 `os.path.join` 的话在 Windows 上只剩反斜杠一种，正斜杠写法就漏了。
-_REPO_STORES = ("data/wecom-cli-cc",)
+#
+# 为什么证据库也在这里（`notes/v2-hotl-contract.md` §6、P0 设计 §7.1）：
+#   **被审对象能改证据，整套就白做了。** 账本记的是"谁做了什么、算不算成"，
+#   如果执行 Agent 能读能写，它可以删掉自己的越界记录、甚至伪造判据结论。
+#   `data/tokens/` 是 P1 的令牌目录，现在先一起挡上（省得接 P1 时漏）。
+_REPO_STORES = ("data/wecom-cli-cc",
+                "data/ledger.db",      # 证据库本体
+                "data/ledger",         # 判据文件 + JSONL 导出
+                "data/tokens")         # P1：scope token（预留）
 # 按**文件名**判的密钥类文件（任何目录下都算）。为什么必须按名字判：
 # 桥给 CC 带的 `--disallowedTools Read(**/.env)` 只管**工作目录内**的文件访问
 # （2026-11-11 实测：cwd 之外的 `.env` 照样被读出来），所以这条底线得由我们兜。
@@ -952,6 +1032,54 @@ def _log_carded(adir, line):
         pass        # 记不了账不影响审批
 
 
+# ---------- 动作流（P2 稽核的原始证据，契约 §5.2） ----------
+#
+# 桥在合同任务启动时注入 `CC_ACTION_LOG=<本任务>.jsonl`；每一次工具调用的
+# **放行 / 拒绝** 都追加一行。普通会话没有这个变量，完全无感。
+#
+# 为什么必须记"被拒绝的尝试"：越界注入往往表现为"连试几次才成功" ——
+# 只看最终状态会把整条尝试链丢掉。这是稽核规则 1/3 的唯一原始依据。
+_ACTION_CTX = {"ev": None}
+
+
+def _action_target(tool_input):
+    for k in ("file_path", "notebook_path", "path"):
+        v = (tool_input or {}).get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return _brief(tool_input or {}, limit=500)
+
+
+def action_log(decision, via="", reason="", tool=None, target=None):
+    """追加一行动作流。记不了不影响判定（桥侧有前置检查，不会静默缺失）。"""
+    if not os.environ.get("CC_ACTION_LOG", "").strip():
+        return
+    try:
+        ev = _ACTION_CTX.get("ev") or {}
+        rec = {
+            "ts": int(time.time()),
+            "tool": tool if tool is not None else (ev.get("tool_name") or ""),
+            "target": (target if target is not None
+                       else _action_target(ev.get("tool_input") or {})),
+            "decision": decision,
+            "via": via,
+        }
+        if reason:
+            rec["reason"] = str(reason)[:300]
+        if ev.get("session_id"):
+            rec["session"] = ev.get("session_id")
+        if not rec["tool"]:
+            return                    # 没有上下文（例如包装器的内部分支）⇒ 不写空行
+        path = os.environ["CC_ACTION_LOG"].strip()
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 # 最后一句话用哪种**方言**说。
 #   · `claude`（默认）：Claude Code 的 PreToolUse 协议 —— 退出码 0 + 一段 JSON；
 #   · `generic`：给不认识这套协议的 harness —— 放行=退出码 0 且不输出，
@@ -960,12 +1088,14 @@ def _log_carded(adir, line):
 DIALECT = "claude"
 
 
-def allow():
+def allow(via=""):
+    action_log("allow", via)
     sys.exit(0)
 
 
-def deny(reason):
+def deny(reason, via=""):
     """按实测推荐的方式拒绝：JSON，理由**原样**交给模型。"""
+    action_log("deny", via, reason)
     if DIALECT == "generic":
         print(json.dumps({"permissionDecision": "deny", "reason": reason},
                          ensure_ascii=False))
@@ -1017,28 +1147,43 @@ def _run(adir):
     name = ev.get("tool_name") or ""
     tool_input = ev.get("tool_input") or {}
     cwd = ev.get("cwd") or ""
+    _ACTION_CTX["ev"] = ev          # P2：动作流从这里取工具名 / 目标
 
     # ① **凭据存储硬 deny**（P1-2）：排在一切开关之前 —— 不看 `CC_APPROVAL_DIR`、
     #    不看免卡白名单（`CC_APPROVAL_AUTO`）、不看 `CC_APPROVAL_ALLOW`。
     #    `Read` 默认直放，这条必须比它更早，否则 `Read <凭据文件>` 一声不响就执行了。
     if _cred_hit(name, tool_input, cwd):
-        deny(CRED_DENY_REASON)
+        deny(CRED_DENY_REASON, via="cred")
+
+    # ①b **任务令牌**（P1，契约 §9.1）：合同任务的每一次工具调用都要过
+    #     有效期 / 撤销校验。只在 `CC_TASK_ID` 存在时生效 —— 普通会话无感。
+    #     排在 plan-only 与"没开审批就放行"之前：撤销必须独立于审批开关成立。
+    scope_reason = scope_gate_reason()
+    if scope_reason:
+        deny(scope_reason, via="token")
+
+    # ⓪ **合同起草（plan-only）**：只放行只读白名单，其余一律拒绝。
+    #    边界在闸门，不在提示词 —— 模型可以无视提示，闸门不会。
+    #    排在"没开审批就放行"之前：起草阶段的安全**不依赖**审批开关。
+    if os.environ.get("CC_PLAN_ONLY", "").strip() == "1":
+        if name not in PLAN_ONLY_ALLOW:
+            deny("合同起草阶段只做只读调查（%s 不在只读白名单里）。" % name, via="plan_only")
 
     # 没开审批 ⇒ 这里就是个"静态安全过滤 + 放行"的空壳
     if not adir:
-        allow()
+        allow(via="no_approval")
 
     # ② **免卡白名单**（P1-3，桥按发送者注入 `CC_APPROVAL_AUTO=1`）：
     #    闸门照样跑过上面那一关，只是不再弹卡。免卡用户读不到凭据，其余规则一条不少。
     #    记一行账 —— 否则"这轮没弹卡"事后没法解释是预授权还是闸门没跑。
     if os.environ.get("CC_APPROVAL_AUTO", "").strip() == "1":
         _log_readonly(adir, "[auto] %s %s" % (name, _brief(tool_input)))
-        allow()
+        allow(via="auto")
 
     allow_list = [x.strip() for x in
                   os.environ.get("CC_APPROVAL_ALLOW", DEFAULT_ALLOW).split(",") if x.strip()]
     if name in allow_list:
-        allow()
+        allow(via="allow_list")
 
     # Bash 按**命令**判：纯读直放，其余（含"拿不准"）一律弹卡。
     # `policy` 会写进请求文件，卡面上多一行「策略：…」，让用户一眼看出
@@ -1049,7 +1194,7 @@ def _run(adir):
         ok, policy = classify_bash(cmd)
         if ok:
             _log_readonly(adir, cmd)
-            allow()
+            allow(via="readonly")
 
     ask_card(name, tool_input, policy,
              cwd=ev.get("cwd"), session_id=ev.get("session_id"))
@@ -1076,7 +1221,8 @@ def ask_card(name, tool_input, policy="", cwd=None, session_id=None,
     """
     adir = os.environ.get("CC_APPROVAL_DIR", "").strip()
     if not adir:
-        deny("没有配置审批目录（CC_APPROVAL_DIR），发不出审批卡 ⇒ 保守拒绝。")
+        deny("没有配置审批目录（CC_APPROVAL_DIR），发不出审批卡 ⇒ 保守拒绝。",
+             via="no_approval_dir")
 
     try:
         deadline = float(os.environ.get("CC_APPROVAL_WAIT_SEC", DEADLINE_SEC))
@@ -1103,7 +1249,7 @@ def ask_card(name, tool_input, policy="", cwd=None, session_id=None,
         _write_atomic(req, json.dumps(body, ensure_ascii=False))
     except Exception as e:
         # 写不出请求 ⇒ 桥永远不会知道，别干等
-        deny(f"审批请求写不出来（{e}），保守拒绝。")
+        deny(f"审批请求写不出来（{e}），保守拒绝。", via="card_error")
 
     # 从"请求写出去"这一刻起就记账：即使后面 hook 被杀（`/stop` 杀进程树那次），
     # 也能留下"这张卡是什么、为什么弹"的痕迹。
@@ -1127,7 +1273,7 @@ def ask_card(name, tool_input, policy="", cwd=None, session_id=None,
             _log_carded(adir, "[deny] rid=%s 桥没响应（%.1fs）"
                         % (rid, max(0.5, seen_sec)))
             deny(f"{max(0.5, seen_sec):.1f} 秒内桥没有响应（它可能没在跑），"
-                 f"已按未审批拒绝。这条请求是：{name}")
+                 f"已按未审批拒绝。这条请求是：{name}", via="card_no_bridge")
 
         # ② 等用户在企微上点卡片
         while time.time() - t0 < deadline:
@@ -1137,7 +1283,8 @@ def ask_card(name, tool_input, policy="", cwd=None, session_id=None,
         else:
             _log_carded(adir, "[deny] rid=%s 超时（%.0fs）" % (rid, deadline))
             deny(f"{int(deadline)} 秒内没有点击，已按超时拒绝（这是刻意的默认："
-                 f"没人应答就不执行）。要做的话，重新发一次让人守着。")
+                 f"没人应答就不执行）。要做的话，重新发一次让人守着。",
+                 via="card_timeout")
 
         try:
             with open(dec, encoding="utf-8") as f:
@@ -1147,16 +1294,16 @@ def ask_card(name, tool_input, policy="", cwd=None, session_id=None,
         if verdict.startswith("allow"):
             _log_carded(adir, "[allow] rid=%s" % rid)
             if exit_on_allow:
-                allow()
+                allow(via="card_allow")
             return True
         _log_carded(adir, "[deny] rid=%s 用户拒绝" % rid)
-        deny("用户点了「拒绝」，这条工具调用没有执行。")
+        deny("用户点了「拒绝」，这条工具调用没有执行。", via="card_deny")
     except SystemExit:
         raise
     except Exception as e:
         # **任何意外都要拒绝**：harness 那一层的所有异常路径都是放行，
         # 我们这一层必须反过来，否则"审批"就只是装饰。
-        deny(f"审批通道出错（{type(e).__name__}: {e}），保守拒绝。")
+        deny(f"审批通道出错（{type(e).__name__}: {e}），保守拒绝。", via="card_error")
     finally:
         for p in (req, seen, dec):
             if not p:

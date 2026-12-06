@@ -200,6 +200,15 @@ def main(argv=None):
     # 包装器的结论用"人话"说：理由走 stderr，退出码 126。
     gate.DIALECT = "text"
 
+    # P1：合同任务的令牌闸门 —— 与 hook **同一份判据**，而且排在所有快路径之前
+    # （包括 `CC_APPROVAL_AUTO` 的免卡直放）。撤销对"直接敲 CLI"同样即时生效。
+    scope_reason = gate.scope_gate_reason()
+    if scope_reason:
+        gate.action_log("deny", "token", scope_reason, tool="cli",
+                        target=" ".join([base] + args))
+        print("闸门：" + scope_reason, file=sys.stderr)
+        return 126
+
     # shim 自己带上来的目录优先；没有就退回环境变量（预检/手工调用时用）。
     shim_dir = arg_shim or os.environ.get("CC_GATE_SHIM_DIR", "").strip()
     # `wecom-bot` ⇒ 真身是 `wecom-cli`，另外带一份凭据目录；判定仍按 wecom-cli
@@ -217,6 +226,8 @@ def main(argv=None):
     if os.environ.get("CC_APPROVAL_AUTO", "").strip() == "1":
         if adir:
             gate._log_readonly(adir, "[auto-wrap] %s %s" % (base, " ".join(args)))
+        gate.action_log("allow", "auto", tool="cli",
+                        target=" ".join([base] + args))
         return _run(real, args, extra_env)
 
     # 判定：**与 hook 完全同一套**（`_cli_ok` 认 dws 的 effect 表、lark-cli 的 risk 表、
@@ -225,12 +236,21 @@ def main(argv=None):
     if ok:
         if adir:
             gate._log_readonly(adir, "[wrap] %s %s" % (base, " ".join(args)))
+        gate.action_log("allow", "readonly", tool="cli",
+                        target=" ".join([base] + args))
         return _run(real, args, extra_env)
 
     # 要授权：先证明"能发卡"，再发。没有审批目录 ⇒ 直接拒绝（不降级成放行）。
     # `exit_on_allow=False`：批下来之后**还要执行这条命令**，不能让 allow() 把进程带走。
-    gate.ask_card(base, {"command": " ".join([base] + args)}, policy,
-                  exit_on_allow=False)
+    try:
+        gate.ask_card(base, {"command": " ".join([base] + args)}, policy,
+                      exit_on_allow=False)
+    except SystemExit:
+        gate.action_log("deny", "card", tool="cli",
+                        target=" ".join([base] + args))
+        raise
+    gate.action_log("allow", "card", tool="cli",
+                    target=" ".join([base] + args))
     return _run(real, args, extra_env)
 
 
