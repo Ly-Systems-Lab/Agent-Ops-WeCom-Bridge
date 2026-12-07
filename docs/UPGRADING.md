@@ -106,6 +106,24 @@ v1.0.0 之前那几条是补记的 —— 格式一致，但当时并不全。
 
 ## 七、版本记录
 
+### 2026-12-07 · **v2.1.0**（多 harness + `/mode`）
+
+**这一版把执行 Agent 变成插件，并给审批加了按会话的档位。**
+合同模式仍然只有 Claude Code 能跑：OpenCode 没有执行端令牌拦截点，
+`/task` 会 fail-closed 拒绝（不会静默降级）。
+
+| 区 | 文件 | 能否整份替换 | 你要动脑的地方 |
+|---|---|---|---|
+| **新 harness** | `app/core/harness_opencode.py`、`harness_caps.py`（新增） | ✅ | 新文件，不冲突 |
+| **内核** | `app/core/bridge_core.py`、`runner.py`、`store.py` | ⚠️ **需看** | 审批档位与 caps；你改过审批流就先 diff |
+| **`/mode`** | `app/core/modes.py`（新增） | ✅ | 新文件 |
+| **入口** | `app/bridge.py` | ⚠️ **需看** | harness 工厂分支；你改过启动自检就先 diff |
+| **配置** | `.env.example` | ✅ | 新增 `CC_HARNESS` / `CC_OPENCODE_*`，都有默认值 |
+| **测试** | `tools/test_{modes,harness_caps,opencode_adapter}.py`（新增） | ❌ 通常不抄 | 绑定内部 API |
+
+**兼容性**：默认 `CC_HARNESS=claude`，`/mode` 默认 `inherit` ⇒ 普通消息行为与 v2.0.1 一致。
+**回退**：`git checkout v2.0.1`。
+
 ### 2026-12-07 · **v2.0.1**（审批清理日志修正）
 
 **一行行为修正，没有新功能、没有新配置。** `_approval_decide()` 写决定成功后

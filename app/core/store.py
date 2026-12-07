@@ -24,6 +24,9 @@ class Store:
         CREATE TABLE IF NOT EXISTS seen_msg(
             msg_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_seen_at ON seen_msg(seen_at);
+        CREATE TABLE IF NOT EXISTS chat_modes(
+            chat_key TEXT PRIMARY KEY, mode TEXT NOT NULL,
+            updated_at INTEGER NOT NULL);
         """)
         self._c.commit()
         self._prune()
@@ -88,4 +91,26 @@ class Store:
             self._c.execute(
                 "UPDATE sessions SET session_id=NULL, last_active=? WHERE chat_id=? AND user_id=?",
                 (int(time.time()), chat_id, user_id))
+            self._c.commit()
+
+    # -- `/mode`：按会话的审批策略（v2.1.0）。无记录 = inherit --
+    def get_mode(self, chat_key):
+        with self._lock:
+            row = self._c.execute(
+                "SELECT mode FROM chat_modes WHERE chat_key=?",
+                (chat_key,)).fetchone()
+        return row["mode"] if row else None
+
+    def set_mode(self, chat_key, mode):
+        with self._lock:
+            self._c.execute("""
+                INSERT INTO chat_modes(chat_key,mode,updated_at) VALUES(?,?,?)
+                ON CONFLICT(chat_key) DO UPDATE SET
+                    mode=excluded.mode, updated_at=excluded.updated_at
+            """, (chat_key, mode, int(time.time())))
+            self._c.commit()
+
+    def clear_mode(self, chat_key):
+        with self._lock:
+            self._c.execute("DELETE FROM chat_modes WHERE chat_key=?", (chat_key,))
             self._c.commit()

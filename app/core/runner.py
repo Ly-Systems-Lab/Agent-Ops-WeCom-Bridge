@@ -15,6 +15,7 @@ import time
 from datetime import datetime
 
 from common import LOGDIR, PROGRESS_RAW_CAP, ROOT, log
+from core.harness_caps import HarnessCaps
 from core.text import usage_footer
 
 
@@ -88,6 +89,9 @@ def tool_desc(name, inp):
 
 
 class Runner:
+    name = "claude"
+    label = "Claude Code"
+
     def __init__(self, exe, model, perm_mode, sources, timeout,
                  allowed, disallowed, inject_env, show_usage, model_fn=None,
                  profiles=None):
@@ -123,6 +127,20 @@ class Runner:
                       self.timeout, self.allowed, self.disallowed,
                       self.inject_env, self.show_usage, model_fn=self.model_fn,
                       profiles=self.profiles)
+
+    def caps(self, cwd, sources=None):
+        """这套 Claude Code 配置在**目标目录**里实际能做到什么。
+
+        三段都是**静态**检查（settings 是否注册 hook、hook 是否认识令牌与动作流）；
+        运行时自检在 `approval_selfcheck()`，别把两者混为一谈。
+        """
+        src = self.sources if sources is None else sources
+        ok_a, why_a = approval_configured(cwd, src)
+        ok_t, why_t = token_gate_configured(cwd, src)
+        ok_l, why_l = action_log_configured(cwd, src)
+        return HarnessCaps(name=self.name, approval_gate=ok_a, token_gate=ok_t,
+                           action_log=ok_l, why_approval=why_a,
+                           why_token=why_t, why_action_log=why_l)
 
     def live_model(self):
         """这一轮该用的模型。`model_fn` 抛异常时退回构造时的值 ——

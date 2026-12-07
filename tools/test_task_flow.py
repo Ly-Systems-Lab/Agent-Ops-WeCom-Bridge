@@ -22,6 +22,7 @@ from core import criteria as C          # noqa: E402
 from core import scope_token            # noqa: E402
 from core import task_flow              # noqa: E402
 from core.bridge_core import CoreMixin  # noqa: E402
+from core.harness_caps import HarnessCaps  # noqa: E402
 from core.ledger import LIGHT_TEXT_CLIP, Ledger, new_task_id  # noqa: E402
 
 FAIL = []
@@ -371,6 +372,45 @@ def test_token_gate_preflight():
     check("说明缺模块", "scope_token.py" in msg, msg.replace("\n", " "))
 
 
+def test_contract_caps_gate():
+    print("· harness 能力清单：缺令牌闸门 ⇒ 合同拒绝（换 harness 的 fail-closed）")
+    doc = task_flow.build_doc(new_task_id(), "a" * 64,
+                              draft([{"id": "c1", "title": "t",
+                                      "weight": "required",
+                                      "machine_check": {"kind": "manual",
+                                                        "question": "?"}}]))
+    tmp = tempfile.mkdtemp()
+    b = FakeBridge(tmp)
+
+    class NoTokenRunner(FakeRunner):
+        name = "opencode"
+
+        def caps(self, cwd, sources=None):
+            return HarnessCaps(name="opencode", approval_gate=True,
+                               token_gate=False, action_log=True,
+                               why_token="OpenCode 没有执行端令牌拦截点")
+
+    b.runner = NoTokenRunner()
+    ok, msg = b._task_start(mk_pend(b, doc), "c1", 2, "u1")
+    check("拒绝启动", ok is False, msg)
+    check("点名缺令牌闸门并给出原因",
+          "令牌闸门" in msg and "没有执行端令牌拦截点" in msg,
+          msg.replace("\n", " "))
+    check("槽位已释放", ("c1", 2) not in b._current)
+    check("没有入队", b._q.empty())
+
+    class FullRunner(FakeRunner):
+        name = "fake"
+
+        def caps(self, cwd, sources=None):
+            return HarnessCaps(name="fake", approval_gate=True, token_gate=True,
+                               action_log=True)
+
+    b.runner = FullRunner()
+    ok, msg = b._task_start(mk_pend(b, doc), "c1", 2, "u1")
+    check("三前置齐备 ⇒ 正常启动", ok is True, msg)
+
+
 def test_ledger_unavailable():
     print("· 合同模式 fail-closed：没有证据库就不开始")
     tmp = tempfile.mkdtemp()
@@ -661,6 +701,7 @@ def main():
     test_pending_ttl()
     test_task_start()
     test_token_gate_preflight()
+    test_contract_caps_gate()
     test_ledger_unavailable()
     test_task_finish()
     test_audit_event()

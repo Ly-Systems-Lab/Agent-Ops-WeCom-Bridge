@@ -18,14 +18,13 @@ from datetime import datetime
 from common import (APPROVAL_POLL_SEC, PROGRESS_HEARTBEAT_SEC, cfg, cfg_int,
                     knob, log)
 from core import (audit, audit_llm, children as children_mod, criteria,
-                  scope_token, task_flow)
+                  modes, scope_token, task_flow)
 from core.ledger import (LIGHT_TEXT_CLIP, Ledger, LedgerError, iso,
                          new_task_id)
 from core.model_store import valid_model_name
 from core.platform_switch import platform_list_text
 from core.exec_identity import describe as _exec_identity
-from core.runner import (action_log_configured, approval_configured,
-                         token_gate_configured)
+from core.harness_caps import HarnessCaps, legacy_caps
 from core.text import _looks_like_resume_failure, safe_to_retry_resume
 
 # P3 语义稽核：**每任务最多 1 次**（契约 §9.4）。用进程级集合去重 ——
@@ -770,16 +769,14 @@ class CoreMixin:
                 return ("❌ **证据库不可用，合同模式拒绝启动。**\n"
                         "> 合同的意义就是证据；没有账本，任务不会开始。")
             _, cwd = self._session_for(chatid, chat_type, userid)
-            ok, why = approval_configured(cwd, getattr(self.runner, "sources", ""))
-            if not ok:
+            caps = self._caps(cwd)
+            if not caps.approval_gate:
                 return ("❌ 合同模式需要审批闸门：起草阶段靠它把写操作**全部拦下**。\n"
-                        "> %s" % why)
+                        "> %s" % (caps.why_approval or "当前 harness 不可用"))
             # 令牌闸门也提前查：否则起草完、人点了「开始」才被拒，白等一轮。
-            okt, whyt = token_gate_configured(
-                cwd, getattr(self.runner, "sources", ""))
-            if not okt:
+            if not caps.token_gate:
                 return ("❌ 这个目录的**令牌闸门**还没就绪，合同模式不会开始。\n> %s"
-                        % whyt)
+                        % (caps.why_token or "当前 harness 不可用"))
             r.timeout = min(float(getattr(r, "timeout", 600) or 600),
                             task_flow.PLAN_TIMEOUT_SEC)
             log.info("[task] 起草开始 chat=%s/%s 预算=%ds note=%.40r",
@@ -852,26 +849,16 @@ class CoreMixin:
             if led is None:
                 raise LedgerError("证据库不可用")
             _, cwd = self._session_for(chatid, chat_type, userid)
-            # P1 前置：**这个目录的 hook 必须认识令牌**。旧副本不会校验
-            # `CC_TASK_ID` ⇒ 令牌机制静默失效（比报错危险）；没就绪就不开始。
-            okg, whyg = token_gate_configured(
-                cwd, getattr(self.runner, "sources", ""))
-            if not okg:
+            # 合同三前置：审批 / 令牌 / 动作流。缺一不发车（fail-closed）。
+            # 用 `HarnessCaps` 统一判定 —— 换 harness 后（例如 OpenCode 没有
+            # 执行端令牌拦截点）这里会原样拒绝，而不是带着缺项跑。
+            caps = self._caps(cwd)
+            if not caps.contract_ok:
                 with self._job_lock:
                     self._current.pop(slot, None)
                     self._runners.pop(slot, None)
-                return False, ("❌ **令牌闸门未就绪，任务没有开始**（fail-closed）。\n"
-                               "> %s" % whyg)
-            # P2 前置：hook 还必须会写**动作流**。旧副本不写 ⇒ 稽核规则 1/3
-            # 看不到任何动作，报告会显示"pass"（其实是没有证据）。同样 fail-closed。
-            oka, whya = action_log_configured(
-                cwd, getattr(self.runner, "sources", ""))
-            if not oka:
-                with self._job_lock:
-                    self._current.pop(slot, None)
-                    self._runners.pop(slot, None)
-                return False, ("❌ **动作流未就绪，任务没有开始**（fail-closed）。\n"
-                               "> %s" % whya)
+                return False, ("❌ **这套 harness 不能跑合同模式，任务没有开始**"
+                               "（fail-closed）。\n> %s" % caps.contract_why())
             path = self._task_dir("tasks", task_id, "criteria.json")
             criteria.dump(path, doc)          # 不合法的判据在这里也会被拦下
             chash = criteria.criteria_hash(doc)
@@ -1426,6 +1413,12 @@ class CoreMixin:
 
 
     def _model_command(self, arg, userid):
+        # `/model` 改的是 Claude Code 的模型真源；换 harness 后不能假装还能切。
+        runner = getattr(self, "runner", None)
+        if runner is not None and getattr(runner, "name", "claude") != "claude":
+            return ("当前 harness 是 **%s**：模型由它自己的配置决定，`/model` 不生效。\n"
+                    "> OpenCode 的模型请改它的配置，或设 `CC_OPENCODE_MODEL` 后重启桥。"
+                    % getattr(runner, "label", getattr(runner, "name", "?")))
         ms = getattr(self, "model_store", None)
         if ms is None:
             return ("本进程没有启用模型热切换（没有 model_store）。\n\n"
@@ -1919,7 +1912,8 @@ class CoreMixin:
             # ⚠️ 平台**并进「档位」这一行**，不单独占一行：卡片上限就是 6 行
             # （见上面那段 42035 的注释）。「从哪进来」和「有多大权限」放一起读着也顺。
             ("档位", f"{self.runner.perm_mode or '默认'} / 超时 {self.runner.timeout}s"
-                     f" · 平台 {self.platform_name or '（未知）'}"),
+                     f" · 平台 {self.platform_name or '（未知）'}"
+                     f" · 审批 {self._mode_get(chatid, chat_type)}"),
             ("模型", model or "（未设置，用 claude 默认）"),
             ("工作区", cwd),
         ]
@@ -1943,7 +1937,80 @@ class CoreMixin:
         threading.Thread(target=_go, daemon=True).start()
 
 
-    def _approval_env(self, chatid, chat_type, userid):
+    # -- `/mode`：按会话的审批策略（v2.1.0） --
+
+    def _mode_get(self, chatid, chat_type):
+        """当前会话的档位；无记录 = `inherit`（与 v2.0.1 行为一致）。"""
+        try:
+            return self.store.get_mode(modes.key(chatid, chat_type)) or modes.DEFAULT
+        except Exception as e:                     # noqa: BLE001
+            log.error("[mode] 读档位失败（按 inherit 处理）：%s", e)
+            return modes.DEFAULT
+
+    def _mode_set(self, chatid, chat_type, mode):
+        k = modes.key(chatid, chat_type)
+        if mode is None:
+            self.store.clear_mode(k)
+        else:
+            self.store.set_mode(k, mode)
+
+    def _mode_cmd(self, arg, chatid, chat_type, userid):
+        """`/mode` 的同步入口：只读写一行 SQLite，不碰模型、不进队列。"""
+        cur = self._mode_get(chatid, chat_type)
+        raw = (arg or "").strip().lower()
+        if not raw:
+            return self._mode_text(cur, chatid, chat_type, userid)
+        if raw in ("inherit", "reset", "default"):
+            self._mode_set(chatid, chat_type, None)
+            log.info("[mode] reset chat=%s/%s → inherit", chatid, chat_type)
+            return "✅ 已恢复默认：**%s**。" % modes.label(modes.DEFAULT)
+        mode, err = modes.parse(raw)
+        if err:
+            return "❌ %s\n> 当前：**%s**（`%s`）" % (err, modes.label(cur), cur)
+        # 切之前先确认**真的能生效**，否则就是在假装切换成功。
+        if not self.approval_dir:
+            return ("❌ 审批总开关没开（`CC_APPROVAL=0`），`/mode` 不会生效。\n"
+                    "> 当前：**%s**。在 `.env` 里设 `CC_APPROVAL=1` 并重启桥。"
+                    % modes.label(cur))
+        _, cwd = self._session_for(chatid, chat_type, userid)
+        caps = self._caps(cwd)
+        if not caps.approval_gate:
+            return ("❌ 这套 harness 在当前目录没有可用的审批闸门，`/mode` 不会生效。\n"
+                    "> %s" % (caps.why_approval or "不可用"))
+        self._mode_set(chatid, chat_type, mode)
+        log.info("[mode] chat=%s/%s → %s by %s", chatid, chat_type, mode, userid)
+        return "✅ 本会话已切到 **%s**（`%s`）。\n> %s" % (
+            modes.label(mode), mode, self._mode_hint(mode))
+
+    def _mode_text(self, mode, chatid, chat_type, userid):
+        lines = ["当前审批档位：**%s**（`%s`）" % (modes.label(mode), mode), ""]
+        lines.append("`ask` 每张卡 · `auto` 本会话免卡 · `readonly` 只读 · "
+                     "`reset` 回到默认")
+        lines.append("合同任务（`/task`）不受这里影响：永远强制审批 + 令牌 + 动作流。")
+        if not self.approval_dir:
+            lines.append("")
+            lines.append("⚠️ 审批总开关未开（`CC_APPROVAL=0`）："
+                         "`ask` / `readonly` 无法生效。")
+        else:
+            _, cwd = self._session_for(chatid, chat_type, userid)
+            caps = self._caps(cwd)
+            if not caps.approval_gate:
+                lines.append("")
+                lines.append("⚠️ 本目录审批闸门不可用：%s"
+                             % (caps.why_approval or "不可用"))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _mode_hint(mode):
+        return {
+            "ask": "普通消息的写操作会弹卡（压过按人免卡配置）。",
+            "auto": "普通消息免卡；凭据硬 deny 与静态规则仍然生效。",
+            "readonly": "只放行 Read/Grep/Glob/WebFetch/WebSearch；"
+                        "Bash 一律拒绝。",
+        }.get(mode, "")
+
+
+    def _approval_env(self, chatid, chat_type, userid, force_ask=False):
         """这一轮要注入给 claude 子进程的环境变量（hook 靠它找目录 + 找会话）。
 
         **闸门永远在线**（2026-11-10 起，P1-2/P1-3）：只要开了审批，群聊私聊都注入。
@@ -1958,6 +2025,9 @@ class CoreMixin:
             从来没被检查过。
 
         `userid` 是**发这条消息的人**，不是机器人自己 —— 白名单按人，不按聊天类型。
+
+        v2.1.0：会话档位（`/mode`）在这一层落地，`force_ask=True` 用于**合同任务**
+        —— 它必须无视会话档位与按人免卡，永远走审批卡。
         """
         if not self.approval_dir:
             return None
@@ -1968,9 +2038,41 @@ class CoreMixin:
         }
         if self.approval_allow:
             e["CC_APPROVAL_ALLOW"] = self.approval_allow
-        if userid and userid in self.approval_auto_users:
+        mode = "ask" if force_ask else self._mode_get(chatid, chat_type)
+        # 给非 Claude harness 的显式信号：Claude 的 hook 不看它，OpenCode 用它
+        # 决定会话权限（窄规则 / 免卡 / 只读）。
+        e["CC_MODE"] = mode
+        if mode == "readonly":
+            # hook 在判审批**之前**就先看这个标志（plan-only 分支），所以只读
+            # 不依赖审批卡，也不受 `CC_APPROVAL_AUTO` 影响。
+            e["CC_PLAN_ONLY"] = "1"
+        elif mode == "auto":
             e["CC_APPROVAL_AUTO"] = "1"
+        elif mode == "ask":
+            pass                       # 显式不注入 AUTO：压过按人免卡配置
+        elif userid and userid in self.approval_auto_users:
+            e["CC_APPROVAL_AUTO"] = "1"   # inherit：维持 v2.0.1 行为
         return e
+
+
+    def _caps(self, cwd):
+        """这套 harness 在**目标目录**里的能力清单（内核只认这张表）。
+
+        新 harness 自己实现 `caps()`；老 FakeRunner 没有这个方法，就退回
+        Claude Code 的三段静态检查（`legacy_caps`），保证旧单测不破。
+        """
+        fn = getattr(self.runner, "caps", None)
+        if callable(fn):
+            try:
+                return fn(cwd, getattr(self.runner, "sources", ""))
+            except Exception as e:                 # noqa: BLE001
+                log.error("[harness] caps() 失败，按不可用处理：%s: %s",
+                          type(e).__name__, e)
+                return HarnessCaps(name=getattr(self.runner, "name", "?"),
+                                   why_approval=str(e), why_token=str(e),
+                                   why_action_log=str(e))
+        return legacy_caps(cwd, getattr(self.runner, "sources", ""),
+                           name=getattr(self.runner, "name", "claude"))
 
 
     def _check_gate(self, cwd):
@@ -1994,17 +2096,17 @@ class CoreMixin:
             return
         checked.add(key)
         try:
-            ok, why = approval_configured(cwd, getattr(self.runner, "sources", ""))
+            caps = self._caps(cwd)
         except Exception as e:                     # noqa: BLE001
-            log.error("[approval] 检查 %s 的 hook 失败：%s: %s", cwd, type(e).__name__, e)
+            log.error("[approval] 检查 %s 的闸门失败：%s: %s", cwd, type(e).__name__, e)
             return
-        if ok:
-            log.info("[approval] %s 的审批 hook 检查通过（%s）", cwd, why)
+        if caps.approval_gate:
+            log.info("[approval] %s 的审批闸门检查通过（%s）", cwd, caps.name)
         else:
-            log.error("[approval] ⚠️ %s **没有可用的审批 hook**：%s"
+            log.error("[approval] ⚠️ %s **没有可用的审批闸门**：%s"
                       " ⇒ 这个目录里的工具调用**不会弹卡**"
                       "（CC_APPROVAL_DIR 已注入，但没人读）。",
-                      cwd, why)
+                      cwd, caps.why_approval or "不可用")
 
 
     def _approval_decide(self, rid, allow, why=""):
@@ -2726,8 +2828,10 @@ class CoreMixin:
         task_closed = False
         try:
             cb = pump.update if pump else None
-            # 审批环境变量只在开了审批时才传（没开就别给 runner 加无关参数）
-            aenv = self._approval_env(chatid, chat_type, userid)
+            # 审批环境变量只在开了审批时才传（没开就别给 runner 加无关参数）。
+            # v2.1.0：合同任务 `force_ask=True` —— 会话档位与按人免卡都不能削弱合同。
+            aenv = self._approval_env(chatid, chat_type, userid,
+                                      force_ask=bool(task_id))
             if aenv:
                 # 注入了审批环境 ≠ 真的会弹卡：hook 是挂在**这个 cwd** 的
                 # settings 里的。没有就当场报出来，别让它静默放行。
@@ -2973,6 +3077,12 @@ class CoreMixin:
                 or lowered.startswith("/audit\t")):
             self.plat_reply(response_url, self._audit_cmd(
                 text.strip()[len("/audit"):].strip(), chatid, chat_type))
+            return
+        # `/mode`：按会话的审批档位（v2.1.0）。只读写一行 SQLite，不进队列。
+        if (lowered == "/mode" or lowered.startswith("/mode ")
+                or lowered.startswith("/mode\t")):
+            self.plat_reply(response_url, self._mode_cmd(
+                text.strip()[len("/mode"):].strip(), chatid, chat_type, userid))
             return
 
         # —— 合同模式（v2.0.0）：只在**这个会话真的有待确认草案**时拦 1/2/3 ——

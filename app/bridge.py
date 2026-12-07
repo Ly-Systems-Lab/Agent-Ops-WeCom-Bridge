@@ -153,6 +153,8 @@ class _BridgeCommon(CoreMixin):
         self.bot_name = bot_name
         self.store = store
         self.runner = runner
+        # 状态卡文案（平台层读 `agent_label`）：换 harness 时别再说"Claude Code"。
+        self.agent_label = getattr(runner, "label", "") or "Claude Code"
         # 模型的唯一真源（core/model_store.py）。None = 本进程没启用热切换
         # （老单测这么构造）⇒ `/model` 会如实回"没有启用"，而不是静默不干活。
         self.model_store = model_store
@@ -694,23 +696,41 @@ def main():
     # 有它，同一张候选表里才能同时放"云端"和"本地 Ollama"两种端点。
     model_profiles = ModelProfiles(
         cfg("CC_MODEL_PROFILES") or os.path.join(ROOT, "data", "model_profiles.json"))
-    runner = Runner(
-        exe=cfg("CC_CLAUDE_EXE", os.path.expanduser(r"~\.local\bin\claude.exe")),
-        model=cfg("CC_MODEL"),
-        model_fn=model_store.current,
-        # 默认 dontAsk：实测（tools/probe_permission_modes.py，2026-10-28）在 headless 下
-        # **只有 plan / dontAsk / manual 真的拦住 Bash+Write**；acceptEdits 与 auto 照样执行。
-        # dontAsk 比 plan 干净（plan 会往 ~/.claude/plans/ 写计划文件），且拒绝会进
-        # permission_denials，桥能如实回报给用户。想让机器人干活再自己改成全自动。
-        perm_mode=cfg("CC_PERMISSION_MODE", DEFAULT_PERM_MODE),
-        sources=cfg("CC_SETTING_SOURCES", "project,local"),
-        timeout=cfg_int("CC_TIMEOUT_SEC", 600),
-        allowed=cfg("CC_ALLOWED_TOOLS"),
-        disallowed=cfg("CC_DISALLOWED_TOOLS", DEFAULT_DISALLOWED),
-        inject_env=inject,
-        show_usage=cfg_bool("CC_SHOW_USAGE", True),
-        profiles=model_profiles,
-    )
+    # v2.1.0：执行 Agent 是插件（`CC_HARNESS`）。内核只认 `runner.caps()`。
+    harness = (cfg("CC_HARNESS", "claude") or "claude").strip().lower()
+    if harness in ("", "claude"):
+        runner = Runner(
+            exe=cfg("CC_CLAUDE_EXE", os.path.expanduser(r"~\.local\bin\claude.exe")),
+            model=cfg("CC_MODEL"),
+            model_fn=model_store.current,
+            # 默认 dontAsk：实测（tools/probe_permission_modes.py，2026-10-28）在 headless 下
+            # **只有 plan / dontAsk / manual 真的拦住 Bash+Write**；acceptEdits 与 auto 照样执行。
+            # dontAsk 比 plan 干净（plan 会往 ~/.claude/plans/ 写计划文件），且拒绝会进
+            # permission_denials，桥能如实回报给用户。想让机器人干活再自己改成全自动。
+            perm_mode=cfg("CC_PERMISSION_MODE", DEFAULT_PERM_MODE),
+            sources=cfg("CC_SETTING_SOURCES", "project,local"),
+            timeout=cfg_int("CC_TIMEOUT_SEC", 600),
+            allowed=cfg("CC_ALLOWED_TOOLS"),
+            disallowed=cfg("CC_DISALLOWED_TOOLS", DEFAULT_DISALLOWED),
+            inject_env=inject,
+            show_usage=cfg_bool("CC_SHOW_USAGE", True),
+            profiles=model_profiles,
+        )
+    elif harness == "opencode":
+        from core.harness_opencode import OpencodeRunner
+        runner = OpencodeRunner(
+            exe=cfg("CC_OPENCODE_EXE", "opencode"),
+            host=cfg("CC_OPENCODE_HOST", "127.0.0.1"),
+            port=cfg_int("CC_OPENCODE_PORT", 0),
+            password=cfg("CC_OPENCODE_PASSWORD"),
+            model=cfg("CC_OPENCODE_MODEL"),
+            timeout=cfg_int("CC_TIMEOUT_SEC", 600),
+            sources=cfg("CC_SETTING_SOURCES", "project,local"),
+            cwd=cc_cwd,
+        )
+    else:
+        log.error("[main] 未知 CC_HARNESS=%r（可用：claude / opencode）", harness)
+        return 2
     # 单实例保护：自启 + 手动启动/测试同时跑 = 双份回复、双份执行。
     # ⚠️ 互斥量**按平台分开**：两个平台是不同的机器人、不同的长连接，
     #    同时跑不冲突；而同**一个**平台起两份就会分摊事件（飞书 3c 实测，
@@ -761,26 +781,32 @@ def main():
         # 群聊那个目录，等于给私聊留一道"看起来有、实际不跑"的空闸门。
         # 闸门现在对**所有**人都启动（免卡用户也走 hook，只是不弹卡），
         # 所以私聊目录**无条件**一起检 —— 不再有"这条路上没闸门"的盲区。
-        cwd_checks = [("群聊", cc_cwd)]
-        if cc_cwd_dm != cc_cwd:
-            cwd_checks.append(("私聊", cc_cwd_dm))
-        for label, d in cwd_checks:
-            ok_cfg, why_cfg = approval_configured(d, runner.sources)
-            ok_run, why_run = (False, "（静态检查没过，未执行）")
-            if ok_cfg:
-                ok_run, why_run = approval_selfcheck(d, approval_dir)
-            if not (ok_cfg and ok_run):
-                # ⚠️ **拒绝启动**，不再"降级成不启用审批"（2026-10-29 复核 #2①）。
-                # 原写法：自检失败只打一行 ERROR，然后把 approval_dir 置空照常启动 ——
-                # 用户明明按了"要审批"，实际却在**全自动无闸**状态下跑。那和"假装有闸门"没区别。
-                log.error("[approval] 你设了 CC_APPROVAL=1，但 %s 的审批**没法真正生效**"
-                          " —— 拒绝启动。目录：%s", label, d)
-                log.error("[approval] ① 加载链路：%s", why_cfg)
-                log.error("[approval] ② 脚本可跑：%s", why_run)
-                log.error("[approval] 修好再启；或不想要审批就把 .env 里的 CC_APPROVAL 改成 0"
-                          "（那是一次显式选择，不会有闸门的错觉）。")
-                return 5
-            log.info("[approval] %s 自检通过：%s；hook 能写出请求。", label, why_cfg)
+        if getattr(runner, "name", "claude") == "opencode":
+            # OpenCode 的审批走 `permission.asked` 事件，不经过 Claude 的 hook。
+            # 这里不跑 hook 自检；能否真正弹卡由适配器的会话权限规则保证。
+            log.info("[approval] OpenCode harness：审批走 permission 事件，"
+                     "跳过 Claude hook 自检")
+        else:
+            cwd_checks = [("群聊", cc_cwd)]
+            if cc_cwd_dm != cc_cwd:
+                cwd_checks.append(("私聊", cc_cwd_dm))
+            for label, d in cwd_checks:
+                ok_cfg, why_cfg = approval_configured(d, runner.sources)
+                ok_run, why_run = (False, "（静态检查没过，未执行）")
+                if ok_cfg:
+                    ok_run, why_run = approval_selfcheck(d, approval_dir)
+                if not (ok_cfg and ok_run):
+                    # ⚠️ **拒绝启动**，不再"降级成不启用审批"（2026-10-29 复核 #2①）。
+                    # 原写法：自检失败只打一行 ERROR，然后把 approval_dir 置空照常启动 ——
+                    # 用户明明按了"要审批"，实际却在**全自动无闸**状态下跑。那和"假装有闸门"没区别。
+                    log.error("[approval] 你设了 CC_APPROVAL=1，但 %s 的审批**没法真正生效**"
+                              " —— 拒绝启动。目录：%s", label, d)
+                    log.error("[approval] ① 加载链路：%s", why_cfg)
+                    log.error("[approval] ② 脚本可跑：%s", why_run)
+                    log.error("[approval] 修好再启；或不想要审批就把 .env 里的 CC_APPROVAL 改成 0"
+                              "（那是一次显式选择，不会有闸门的错觉）。")
+                    return 5
+                log.info("[approval] %s 自检通过：%s；hook 能写出请求。", label, why_cfg)
         log.info("[approval] 审批已开启 —— 等待 %ss、只读直放=%s",
                  cfg_int("CC_APPROVAL_WAIT_SEC", 120),
                  cfg("CC_APPROVAL_ALLOW") or "(默认 Read,Grep,Glob,TodoWrite)")

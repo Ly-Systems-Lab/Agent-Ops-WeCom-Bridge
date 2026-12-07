@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """分层不变量检查 —— 抽层之后，用机器而不是靠自觉守住边界。
 
-三条判据（任何一条破了都说明「分层」只是文件级搬家）：
+四条判据（任何一条破了都说明「分层」只是文件级搬家）：
 
   ① **核心层不认识平台**：`app/core/` 里不许出现平台帧名、平台错误码、WebSocket 字面量。
   ② **核心层不反向依赖**：`app/core/` 不许 import `platforms`。
   ③ **平台层不反向依赖入口**：`app/platforms/` 不许 import `bridge`（否则成环）。
+  ④ **内核不认识具体 harness**（v2.1.0）：消息/合同内核只认 `HarnessCaps`，
+     不许 import `core.runner` 或 `core.harness_<具体>`。能力探测统一走
+     `core/harness_caps.py`（它允许懒加载 Claude 的三段检查）。
 
 注释与文档串**会被剥掉**再检查 —— 判据针对的是代码。核心层的说明文字里也不该
 出现这些名字；本文件是唯一例外（令牌就写在这里）。
@@ -40,6 +43,14 @@ REVERSE_DEPS = {
     "core": ["platforms"],
     "platforms": ["bridge"],
 }
+
+# ④ 内核文件：不许 import 具体 harness。`harness_caps.py` 例外 —— 它是能力
+#    探测层（允许懒加载 Claude 的三段静态检查），但消息/合同内核不许绕过它。
+KERNEL_FILES = {
+    "bridge_core.py", "task_flow.py", "ledger.py", "audit.py", "audit_llm.py",
+    "criteria.py", "store.py", "modes.py", "control.py", "children.py",
+}
+HARNESS_MODULES = ("core.runner", "core.harness_opencode", "core.harness_openclaw")
 
 
 def strip_comments(src):
@@ -86,6 +97,22 @@ def imports_of(path):
     return out
 
 
+def import_modules_of(path):
+    """完整的模块名（`core.runner` 这种带点写法），给 ④ 用。
+
+    `imports_of()` 只取顶层名（`core` / `platforms`），够判 ②③；
+    判 ④ 必须看完整路径。
+    """
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    out = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            out.add(node.module)
+    return out
+
+
 def py_files(sub):
     base = os.path.join(APP, sub)
     for dirpath, dirnames, names in os.walk(base):
@@ -113,6 +140,12 @@ def main():
         for m in imports_of(path):
             if m in REVERSE_DEPS["core"]:
                 fails.append(f"{rel(path)}  核心层反向 import {m!r}")
+        if os.path.basename(path) in KERNEL_FILES:
+            for m in import_modules_of(path):
+                for bad in HARNESS_MODULES:
+                    if m == bad or m.startswith(bad + "."):
+                        fails.append(f"{rel(path)}  内核 import 了具体 harness {bad!r}"
+                                     f"（只许走 HarnessCaps）")
 
     for path in py_files("platforms"):
         for m in imports_of(path):
