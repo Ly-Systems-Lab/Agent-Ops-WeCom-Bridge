@@ -2008,16 +2008,28 @@ class CoreMixin:
 
 
     def _approval_decide(self, rid, allow, why=""):
-        """把决定写成文件交给 hook —— **只有 hook 真读到了才算数**。"""
+        """把决定写成文件交给 hook —— **只有 hook 真读到了才算数**。
+
+        写成功后**立刻**在锁内标 `resolved`：hook 读到决定就会删掉 `.req.json`，
+        而清理线程是按"文件消失 + 有没有 resolved"分日志级别的。若等调用方
+        （可能卡在改卡，最多 15 秒）再标一次，清理线程会先看到"文件没了但没处理过"，
+        打出误导性的 WARNING，而卡片其实已经 allow（2026-12-07 Pi 实测）。
+        **决定一旦落盘，这张卡就按"已处理"收口，与改卡快慢无关。**
+        调用方之后再调 `_approval_resolve` 是幂等的。
+        """
         path = os.path.join(self.approval_dir, rid + ".decision")
         try:
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write("allow\n" if allow else "deny\n")
-            log.info("[approval] rid=%s 决定=%s %s", rid, "allow" if allow else "deny", why)
-            return True
         except Exception as e:
             log.error("[approval] 写决定失败 rid=%s: %s", rid, e)
             return False
+        with self._approval_lock:
+            info = self._approvals.get(rid)
+            if info is not None:
+                info["resolved"] = True
+        log.info("[approval] rid=%s 决定=%s %s", rid, "allow" if allow else "deny", why)
+        return True
 
 
     def _approval_resolve(self, rid):

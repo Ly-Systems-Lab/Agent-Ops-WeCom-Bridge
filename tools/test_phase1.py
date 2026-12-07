@@ -5,6 +5,7 @@
 """
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -798,6 +799,63 @@ def test_approval():
           (got.get("env") or {}).get("CC_APPROVAL_DIR") == ad
           and (got.get("env") or {}).get("CC_APPROVAL_TARGET") == "cid9|2|u1",
           repr(got.get("env")))
+
+
+def test_approval_decide_resolves():
+    """2026-12-07 回归：决定落盘即算「已处理」，不能等改卡（改卡最多 15 秒）。
+
+    现场：`_approval_decide()` 写完 `.decision`，hook 立刻删 `.req.json`；
+    而 `_approval_resolve()` 排在 `plat_approval_update_card()` 之后 ⇒
+    清理线程先看到文件消失、`resolved` 还是 False ⇒ 打出
+    `WARNING … 且这条**没有处理过**`，而卡片其实已经 allow。
+    """
+    print("\n== 审批清理：写决定后立即 resolved（不再等改卡）==")
+    tmp = tempfile.mkdtemp(prefix="ccbridge-decide-")
+    store = bridge.Store(os.path.join(tmp, "ap.db"))
+
+    class FakeRunner:
+        perm_mode = "bypassPermissions"
+        timeout = 600
+
+        def kill_current(self):
+            return True
+
+    ad = os.path.join(tmp, "approvals")
+    os.makedirs(ad, exist_ok=True)
+    b = bridge.Bridge(BOT_ID, "sec", "u1", "", "CC BOT", store, FakeRunner(),
+                      tmp, 18000, 20, 0, approval_dir=ad, approval_wait_sec=120)
+    b.send_card = lambda *a, **k: {"sent": True, "errcode": 0, "errmsg": ""}
+    b.send_markdown = lambda *a, **k: {"sent": True, "errcode": 0, "errmsg": ""}
+
+    with open(os.path.join(ad, "ridx.req.json"), "w", encoding="utf-8") as f:
+        json.dump({"id": "ridx", "tool_name": "Write", "tool_input": {},
+                   "target": "cid|2|u1"}, f, ensure_ascii=False)
+    b._approval_scan_once()
+    check("请求已登记", "ridx" in b._approvals, repr(list(b._approvals)))
+
+    b._approval_decide("ridx", True)      # 只写决定，**不**调用 _approval_resolve
+    check("写决定后立刻标 resolved（不等改卡）",
+          b._approvals.get("ridx", {}).get("resolved") is True)
+
+    # hook 读到决定后删请求文件 ⇒ 清理线程看到的应是"已处理"，不该报 WARNING
+    recs = []
+
+    class H(logging.Handler):
+        def emit(self, record):
+            recs.append(record)
+
+    lg = logging.getLogger("bridge")
+    h = H()
+    lg.addHandler(h)
+    try:
+        os.remove(os.path.join(ad, "ridx.req.json"))
+        b._approval_scan_once()
+    finally:
+        lg.removeHandler(h)
+    check("请求文件消失 ⇒ 记录清理", "ridx" not in b._approvals)
+    check("不做假警告（已处理过 ⇒ 全部低于 WARNING）",
+          all(r.levelno < logging.WARNING for r in recs),
+          repr([(r.levelname, r.getMessage()) for r in recs]))
 
 
 def test_runner():
@@ -2324,6 +2382,7 @@ def main():
     test_runner_stream()
     test_progress_pump()
     test_approval()
+    test_approval_decide_resolves()
     test_review_fixes()
     test_ordering_and_labels()
     test_usage_footer()
