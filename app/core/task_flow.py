@@ -22,7 +22,9 @@ from core import criteria as C
 
 # 起草阶段的硬上限（§3.2）。时间由桥硬执行；轮数写进提示词（CLI 没有公开的
 # `--max-turns`，不拿没验证过的参数去赌）。
-PLAN_TIMEOUT_SEC = 60
+# v2.1.1：默认 60 → 90。Pi 实测成功那次用了 35.7 秒，60 秒余量只有 40%。
+# 运行时可用 `CC_PLAN_TIMEOUT_SEC` 覆盖（桥侧读取，见 `_plan_timeout`）。
+PLAN_TIMEOUT_SEC = 90
 PLAN_MAX_TURNS = 4
 
 # 确认窗口。过期就作废 —— 否则一句普通的 "1" 会被当成"开始执行"。

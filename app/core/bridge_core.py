@@ -60,24 +60,35 @@ class ProgressPump:
     一帧就是一条限流额度（30 条/分钟、1000 条/小时），所以宁少勿多。
     """
 
-    def __init__(self, st, chatid, chat_type, heartbeat_sec=PROGRESS_HEARTBEAT_SEC):
+    def __init__(self, st, chatid, chat_type, heartbeat_sec=PROGRESS_HEARTBEAT_SEC,
+                 label="正在跑", icon="⏳", idle_heartbeat=False):
         self.st = st
         self.chatid = chatid
         self.chat_type = chat_type
         self.hb = max(0.0, float(heartbeat_sec or 0))
+        self.label = label or "正在跑"
+        self.icon = icon or "⏳"
+        # 起草阶段可能"一次工具都没调"就先想很久；这时也要让用户看到心跳，
+        # 否则气泡会一直停在 ack 上（普通消息保持旧行为：第 1 步之后才补心跳）。
+        self.idle_hb = bool(idle_heartbeat)
         self.started = time.time()
         self._lock = threading.Lock()
         self._desc = ""
         self._tools = 0
         self._dirty = threading.Event()
         self._stop = threading.Event()
-        self._last_sent = 0.0
+        # 从"现在"起算：写成 0 会让 `hb - (now - 0)` 一直是负数 ⇒ 20Hz 空转。
+        self._last_sent = self.started
         self.sent = 0            # 真发出去的帧数（测试/诊断用）
         self._t = threading.Thread(target=self._loop, daemon=True, name="progress-pump")
         self._t.start()
 
     def _content(self, desc, n):
-        head = f"⏳ 正在跑（{time.time() - self.started:.0f}s · 第 {n} 步）"
+        if n:
+            head = (f"{self.icon} {self.label}"
+                    f"（{time.time() - self.started:.0f}s · 第 {n} 步）")
+        else:                    # 还没调过工具：只报"还活着"
+            head = f"{self.icon} {self.label}（已 {time.time() - self.started:.0f}s）"
         return head + (f"\n🛠 {desc}" if desc else "")
 
     def _push(self, desc, n):
@@ -106,7 +117,7 @@ class ProgressPump:
             if fired:
                 self._dirty.clear()
                 self._push(desc, n)
-            elif self.hb and n:
+            elif self.hb and (n or self.idle_hb):
                 self._push(desc, n)      # 兜底心跳：没新进展也要让用户知道它还活着
 
     def update(self, desc, n_tools=0):
@@ -734,19 +745,65 @@ class CoreMixin:
         return os.path.splitext(os.path.basename(exe))[0] or "agent"
 
     def _task_async(self, request, chatid, chat_type, userid, response_url,
-                    note=""):
-        """起草放到旁路线程：一次只读调查最多 60 秒，**不能堵回调线程**
-        （`/stop` 也在同一条线上）。"""
+                    note="", reply_token=""):
+        """起草放到旁路线程：一次只读调查，**不能堵回调线程**
+        （`/stop` 也在同一条线上）。
+
+        起草阶段有一段时间没有任何输出（30~90 秒）。v2.1.1 起，如果回调带了
+        `reply_token`，就和普通消息一样**开一条流式气泡**：首帧是 ack，之后
+        `ProgressPump` 推真实工具进度，最后用同一个气泡装判据草案 ——
+        用户不会再对着黑屏猜它死没死。没有 token 时退回一次性回复。
+        """
         def _go():
+            since = self._side_count(chatid, chat_type)
+            st = None
+            pump = None
             try:
-                text = self._task_draft(request, chatid, chat_type, userid, note)
+                if reply_token:
+                    st = self.plat_open_bubble(reply_token, chatid, chat_type)
+                    if st is not None:
+                        ack = ("🧾 起草判据中…（只读调查，最多 %d 秒；"
+                               "发 `/stop` 可中断）" % self._plan_timeout())
+                        r = st.send(ack, finish=False)
+                        if r.get("dead"):
+                            log.warning("[task] 起草气泡建不出来（%s）⇒ 退回一次性回复",
+                                        r.get("errmsg"))
+                            st = None
+                        else:
+                            # 起草的心跳收紧到 ≤20 秒（配置成 0 = 关，保持关闭），
+                            # 并且允许"第 0 步"也补心跳 —— 模型思考时也要看得到它还活着。
+                            hb = getattr(self, "progress_hb_sec",
+                                         PROGRESS_HEARTBEAT_SEC)
+                            hb = 0 if hb <= 0 else min(20.0, float(hb))
+                            pump = ProgressPump(
+                                st, chatid, chat_type, heartbeat_sec=hb,
+                                label="起草判据", icon="🧾", idle_heartbeat=True)
+                text = self._task_draft(request, chatid, chat_type, userid, note,
+                                        on_progress=(pump.update if pump else None))
             except Exception as e:                 # noqa: BLE001
                 log.exception("[task] 起草失败")
                 text = "⚠️ 起草时出错：%s: %s" % (type(e).__name__, e)
-            self.plat_reply(response_url, text)
+            finally:
+                if pump is not None:               # 必须在定稿之前收口
+                    pump.close()
+                    pump = None
+            if st is not None:
+                # 被 `/stop` 打断时，气泡收口别写"✅ 已完成"（那是另一件事）。
+                closing = ("⏹ 起草已停止，结果见下 ↓"
+                           if text.startswith("⏹") else None)
+                self._finish(st, chatid, chat_type, text, since=since,
+                             closing=closing)
+            else:
+                self.plat_reply(response_url, text)
         threading.Thread(target=_go, daemon=True, name="task-draft").start()
 
-    def _task_draft(self, request, chatid, chat_type, userid, note=""):
+    @staticmethod
+    def _plan_timeout():
+        """起草预算（秒）。默认 90；`CC_PLAN_TIMEOUT_SEC` 可调（最小 10）。"""
+        return max(10, cfg_int("CC_PLAN_TIMEOUT_SEC", task_flow.PLAN_TIMEOUT_SEC))
+
+    def _task_draft(self, request, chatid, chat_type, userid, note="",
+                    on_progress=None):
         request = (request or "").strip()
         if not request:
             return ("用法：`/task <你的请求>`\n"
@@ -777,20 +834,29 @@ class CoreMixin:
             if not caps.token_gate:
                 return ("❌ 这个目录的**令牌闸门**还没就绪，合同模式不会开始。\n> %s"
                         % (caps.why_token or "当前 harness 不可用"))
-            r.timeout = min(float(getattr(r, "timeout", 600) or 600),
-                            task_flow.PLAN_TIMEOUT_SEC)
+            plan_timeout = self._plan_timeout()
+            r.timeout = min(float(getattr(r, "timeout", 600) or 600), plan_timeout)
             log.info("[task] 起草开始 chat=%s/%s 预算=%ds note=%.40r",
-                     chatid, chat_type, task_flow.PLAN_TIMEOUT_SEC, note)
-            res = r.run(task_flow.build_prompt(request, note), None, cwd,
-                        extra_env={"CC_PLAN_ONLY": "1"})
+                     chatid, chat_type, plan_timeout, note)
+            kw = {"extra_env": {"CC_PLAN_ONLY": "1"}}
+            if on_progress is not None:
+                kw["on_progress"] = on_progress
+            res = r.run(task_flow.build_prompt(request, note), None, cwd, **kw)
             text = (res or {}).get("text") or ""
             if (res or {}).get("timed_out"):
                 return ("❌ 起草超时（%d 秒内没有给出判据）。\n"
-                        "> 把请求缩窄一点再试。" % task_flow.PLAN_TIMEOUT_SEC)
+                        "> 把请求缩窄一点再试。" % plan_timeout)
+            if (res or {}).get("stopped"):
+                # 用户中途 `/stop`：别把"被停止"说成"模型没有给出合法 JSON"
+                # （2026-12-08 真机日志实测就是这句错的）。
+                return ("⏹ 起草已停止（你发了 `/stop`），**没有冻结任何东西**。\n"
+                        "> 需要继续时重新发 `/task`。")
             if (res or {}).get("is_error"):
                 return "❌ 起草失败：%s" % (" ".join(text.split())[:400] or "（无输出）")
             draft = task_flow.extract_json(text)
             if draft is None:
+                # 落盘原文：这轮"为什么没出 JSON"以前只能靠用户转述。
+                log.warning("[task] 草案没有 JSON text=%.800r", text)
                 return ("❌ 起草失败：模型没有给出合法 JSON，**没有冻结任何东西**。\n"
                         "> 原文（前 400 字）：%s\n"
                         "> 可以回 2 重拟，或把请求说得更具体。"
@@ -800,6 +866,10 @@ class CoreMixin:
             try:
                 doc = task_flow.build_doc(task_id, req_sha, draft)
             except criteria.CriteriaError as e:
+                # 把**被拒的草案原文**也落下来：否则只能从字节数猜是哪条规则
+                # 没过（2026-12-08 真机踩到，查不到具体报错）。
+                log.warning("[task] 判据草案被拒 task=%s err=%s draft=%.800r",
+                            task_id, e, text)
                 return ("❌ 起草出的判据不合法，**已拒绝冻结**：\n> %s\n"
                         "> 回 2 重拟，或把请求说得更具体。" % e)
             self._pending_put(slot, {"task_id": task_id, "doc": doc,
@@ -824,8 +894,14 @@ class CoreMixin:
                 log.error("[ledger] 取消记录写不进去：%s", e)
         return "已取消这份判据草案 —— **没有执行任何东西**。"
 
-    def _task_start(self, pend, chatid, chat_type, userid):
-        """人点「开始」：冻结 ⇒ 写账本 ⇒ 起正式任务。返回 `(ok, text)`。"""
+    def _task_start(self, pend, chatid, chat_type, userid,
+                    reply_token="", response_url=""):
+        """人点「开始」：冻结 ⇒ 写账本 ⇒ 起正式任务。返回 `(ok, text)`。
+
+        入队的 job 会带上这条「1」消息的 `reply_token` 与 `response_url`：
+        执行阶段因此也能开流式气泡（v2.1.1 之前它的 req_id 是空的，用户只
+        在超过 `CC_PROGRESS_SEC` 秒后收到一条「还在跑」）。
+        """
         doc = pend["doc"]
         task_id = pend["task_id"]
         request = pend["request"]
@@ -918,7 +994,14 @@ class CoreMixin:
         job = {"chatid": chatid, "chat_type": chat_type, "userid": userid,
                "text": request, "msgid": "", "image_url": "", "image_aeskey": "",
                "image_local": "", "image_total": 0, "image_ext": "",
-               "image_error": "", "req_id": "", "response_url": "",
+               "image_error": "",
+               # 执行阶段的流式气泡：用「1」这条消息的凭证（v2.1.1）。
+               "req_id": reply_token or "",
+               "response_url": response_url or "",
+               # 气泡首帧就说清"判据已冻结"，别只说"收到，处理中"。
+               "ack": ("✅ 判据已冻结（`%s`），开始执行。\n"
+                       "> 跑完会另发一条**判据回执**（结论由桥按冻结的判据算）。"
+                       % task_id),
                "epoch": self._epoch_of(chatid, userid),
                "task_id": task_id, "task_doc": doc,
                "scope_token": tok.get("token_file", "")}
@@ -2491,7 +2574,7 @@ class CoreMixin:
             return self._side_msgs.get(key, 0) + self._side_msgs.get(None, 0)
 
 
-    def _finish(self, st, chatid, chat_type, text, since=None):
+    def _finish(self, st, chatid, chat_type, text, since=None, closing=None):
         """收尾统一出口：有气泡就复用气泡，没有就走主动推送。
 
         `since` = 本轮开始时的旁路消息计数（见 `_do_job`）。**中途发过任何别的消息**
@@ -2506,7 +2589,7 @@ class CoreMixin:
         if since is not None and self._side_count(chatid, chat_type) != since:
             n = self._side_count(chatid, chat_type) - since
             log.info("[deliver] 本轮中途发过 %d 条旁路消息 ⇒ 气泡收口，答案另发一条", n)
-            r = st.send("✅ 已完成，回答见下 ↓", finish=True)
+            r = st.send(closing or "✅ 已完成，回答见下 ↓", finish=True)
             if not r.get("sent"):
                 # 收口失败也**照发**答案：气泡可能还停在"处理中"，但答案绝不能丢
                 log.warning("[deliver] 收口气泡没成功（%s）⇒ 答案照发",
@@ -2719,10 +2802,12 @@ class CoreMixin:
 
         # 这一条**流式气泡**装下 ack 与正文（同一个 stream.id，正文覆盖 ack）。
         # 回调没带 req_id 时退回老路径（response_url 回执 + 主动推送），别把消息吞掉。
+        # `job["ack"]`：合同任务执行阶段用它说明"判据已冻结"，普通消息仍是"收到"。
+        ack = job.get("ack") or "收到，处理中…"
         st = self.plat_open_bubble(job["req_id"], chatid, chat_type) if job.get("req_id") else None
         if st is None:
             log.warning("[stream] 回调没带 req_id ⇒ 退回 response_url + 主动推送")
-            self.plat_reply(job.get("response_url") or "", "收到，处理中…")
+            self.plat_reply(job.get("response_url") or "", ack)
 
         # 图片：**在 worker 线程里**下载并落盘，再把"去看这个文件"写成给模型的提示。
         # ⚠️ 必须排在下面的「空消息」早退**之前** —— 图片消息的正文本来就是空的，
@@ -2788,7 +2873,7 @@ class CoreMixin:
         # ack：流式首帧（`finish=false`），正文到点时用**同一个 id** 覆盖它。
         # ⚠️ 必须**在 worker 线程**发（要等回执），不能放在回调的读线程上。
         if st is not None:
-            r = st.send("收到，处理中…", finish=False)
+            r = st.send(ack, finish=False)
             if r.get("dead"):
                 log.warning("[stream] ack 建不出气泡（%s）⇒ 正文将改走主动推送",
                             r["errmsg"])
@@ -3092,8 +3177,14 @@ class CoreMixin:
             raw = text.strip()
             if lowered == "1":
                 self._pending_pop((chatid, chat_type))
-                ok, msg = self._task_start(pend, chatid, chat_type, userid)
-                self.plat_reply(response_url, msg)
+                token = inc.get("reply_token") or ""
+                ok, msg = self._task_start(pend, chatid, chat_type, userid,
+                                           reply_token=token,
+                                           response_url=response_url)
+                # 成功且有 token ⇒ "判据已冻结"由 worker 的气泡首帧发出，
+                # 这里不再回一条（否则就是「回执 + 气泡」两条独立消息）。
+                if not ok or not token:
+                    self.plat_reply(response_url, msg)
                 return
             if lowered == "3":
                 self._pending_pop((chatid, chat_type))
@@ -3107,13 +3198,15 @@ class CoreMixin:
                 note = (pend.get("note") or "").strip()
                 note = (note + "\n" if note else "") + comment
                 self._task_async(pend["request"], chatid, chat_type, userid,
-                                 response_url, note=note)
+                                 response_url, note=note,
+                                 reply_token=inc.get("reply_token") or "")
                 return
         # —— `/task`：进入合同模式（只起草判据，不直接执行） ——
         if (lowered == "/task" or lowered.startswith("/task ")
                 or lowered.startswith("/task\t")):
             self._task_async(text.strip()[len("/task"):].strip(),
-                             chatid, chat_type, userid, response_url)
+                             chatid, chat_type, userid, response_url,
+                             reply_token=inc.get("reply_token") or "")
             return
 
         # —— 普通任务：**本会话**忙就丢弃，别的会话在跑不影响 ——

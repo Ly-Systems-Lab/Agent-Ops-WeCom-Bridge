@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "app"))
 from core import criteria as C          # noqa: E402
 from core import scope_token            # noqa: E402
 from core import task_flow              # noqa: E402
-from core.bridge_core import CoreMixin  # noqa: E402
+from core.bridge_core import CoreMixin, ProgressPump  # noqa: E402
 from core.harness_caps import HarnessCaps  # noqa: E402
 from core.ledger import LIGHT_TEXT_CLIP, Ledger, new_task_id  # noqa: E402
 
@@ -287,6 +287,76 @@ class JobBridge(FakeBridge):
         pass
 
 
+class BubbleFake:
+    """假气泡：记录每一帧 `(content, finish)`。"""
+
+    def __init__(self):
+        self.frames = []
+        self._lock = threading.Lock()
+
+    def send(self, content, finish):
+        with self._lock:
+            self.frames.append((content, bool(finish)))
+        return {"sent": True, "errcode": 0, "errmsg": "", "dead": False}
+
+
+class DraftStreamRunner(FakeRunner):
+    """起草用：跑的时候主动报两条工具进度。"""
+
+    def clone(self):
+        return DraftStreamRunner()
+
+    def run(self, prompt, session_id, cwd, on_progress=None, extra_env=None):
+        if on_progress:
+            on_progress("Read(app/bridge.py)", 1)
+            time.sleep(0.1)      # 给 ProgressPump 线程一个真正发帧的机会
+            on_progress("Grep(criteria)", 2)
+            time.sleep(0.1)
+        item = {"id": "c1", "title": "产物存在", "weight": "required",
+                "machine_check": {"kind": "manual", "question": "ok?"}}
+        return {"ok": True,
+                "text": "```json\n%s\n```" % json.dumps(draft([item])),
+                "is_error": False, "stopped": False, "timed_out": False,
+                "session_id": "s", "denials": [], "usage": None}
+
+
+class StreamBridge(FakeBridge):
+    """起草阶段的气泡外壳：不碰平台，只记帧。"""
+
+    def __init__(self, root, runner=None):
+        super().__init__(root)
+        self.runner = runner or DraftStreamRunner()
+        self.bubble = BubbleFake()
+        self.replies = []
+        self.progress_hb_sec = 0
+
+    def plat_open_bubble(self, reply_token, chatid, chat_type):
+        return self.bubble if reply_token else None
+
+    def plat_reply(self, token, text):
+        self.replies.append(text)
+
+    def plat_deliver(self, bubble, chatid, chat_type, text):
+        return bubble.send(text, finish=True)
+
+    def _side_count(self, chatid=None, chat_type=None):
+        return 0
+
+
+class ExecStreamBridge(JobBridge):
+    """执行阶段的 `_do_job` + 气泡。"""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.bubble = BubbleFake()
+
+    def plat_open_bubble(self, reply_token, chatid, chat_type):
+        return self.bubble if reply_token else None
+
+    def plat_deliver(self, bubble, chatid, chat_type, text):
+        return bubble.send(text, finish=True)
+
+
 def mk_pend(b, doc, request="改一下 README"):
     return {"task_id": doc["task_id"], "doc": doc, "request": request,
             "note": "", "created": time.time(), "userid": "u1",
@@ -314,13 +384,18 @@ def test_task_start():
                                       "weight": "required",
                                       "machine_check": {"kind": "path_exists",
                                                         "path": os.path.join(tmp, "ok.txt")}}]))
-    ok, msg = b._task_start(mk_pend(b, doc), "c1", 2, "u1")
+    ok, msg = b._task_start(mk_pend(b, doc), "c1", 2, "u1",
+                            reply_token="tok-2", response_url="http://r")
     check("返回 ok", ok is True, msg)
     job = b._q.get_nowait()
     check("入队的 job 带 task_id", job.get("task_id") == doc["task_id"])
     check("入队的是用户原话", job.get("text") == "改一下 README")
     check("job 带了已签发的令牌文件",
           os.path.isfile(job.get("scope_token") or ""), str(job.get("scope_token")))
+    check("job 带了 reply_token（执行阶段能开气泡）", job.get("req_id") == "tok-2")
+    check("job 带了 response_url", job.get("response_url") == "http://r")
+    check("ack 说明判据已冻结", "判据已冻结" in (job.get("ack") or ""),
+          (job.get("ack") or "")[:40])
 
     led = Ledger(os.path.join(tmp, "data", "ledger.db"))
     t = led.get_task(doc["task_id"])
@@ -692,6 +767,185 @@ def test_contract_token_env():
           not scope_token.verify_file(tmp, tid)["ok"])
 
 
+class DispatchBridge(CoreMixin):
+    """只测分流接线：`/task` 与「1」有没有把 reply_token 带下去。"""
+
+    allow_users = set()
+    allow_chats = set()
+
+    class _Store:
+        def seen(self, key):
+            return False
+
+    def __init__(self):
+        self.store = self._Store()
+        self._pending_tasks = {}
+        self._pending_lock = threading.Lock()
+        self.calls = []
+
+    def _task_start(self, pend, chatid, chat_type, userid,
+                    reply_token="", response_url=""):
+        self.calls.append(("start", reply_token, response_url))
+        return True, "ok"
+
+    def _task_async(self, request, chatid, chat_type, userid, response_url,
+                    note="", reply_token=""):
+        self.calls.append(("draft", request, reply_token))
+
+    def plat_reply(self, url, text):
+        self.calls.append(("reply", text))
+
+
+def _pend_marker():
+    return {"created": time.time(), "doc": {}, "request": "x", "task_id": "t",
+            "userid": "u1", "chatid": "c1", "chat_type": 2}
+
+
+def test_dispatch_passes_reply_token():
+    print("· 分流：`/task` 与「1」把 reply_token 带进起草/执行（v2.1.1）")
+    b = DispatchBridge()
+    b.core_handle_incoming({
+        "userid": "u1", "chatid": "c1", "chat_type": 2, "raw_chatid": "c1",
+        "text": "/task 改一下 README", "msgtype": "text",
+        "reply_token": "R1", "response_url": "http://r", "dedupe_key": "k1"})
+    check("`/task` 把 reply_token 交给起草",
+          ("draft", "改一下 README", "R1") in b.calls, str(b.calls))
+
+    b._pending_put(("c1", 2), _pend_marker())
+    b.calls.clear()
+    b.core_handle_incoming({
+        "userid": "u1", "chatid": "c1", "chat_type": 2, "raw_chatid": "c1",
+        "text": "1", "msgtype": "text",
+        "reply_token": "R2", "response_url": "http://r", "dedupe_key": "k2"})
+    check("「1」把 reply_token 交给执行",
+          ("start", "R2", "http://r") in b.calls, str(b.calls))
+    check("成功且有 token ⇒ 不另发一次性回执",
+          not any(c[0] == "reply" for c in b.calls), str(b.calls))
+
+    class FailDispatch(DispatchBridge):
+        def _task_start(self, *a, **kw):
+            return False, "boom"
+
+    b2 = FailDispatch()
+    b2._pending_put(("c1", 2), _pend_marker())
+    b2.core_handle_incoming({
+        "userid": "u1", "chatid": "c1", "chat_type": 2, "raw_chatid": "c1",
+        "text": "1", "msgtype": "text",
+        "reply_token": "R3", "response_url": "http://r", "dedupe_key": "k3"})
+    check("失败 ⇒ 仍然一次性回执",
+          any(c[0] == "reply" and "boom" in c[1] for c in b2.calls),
+          str(b2.calls))
+
+
+def test_draft_streams_progress():
+    print("· 起草阶段：流式气泡 + 真实工具进度（v2.1.1）")
+    tmp = tempfile.mkdtemp()
+    b = StreamBridge(tmp)
+    b._task_async("改一下 README", "c1", 2, "u1", "http://reply",
+                  reply_token="tok-1")
+
+    deadline = time.time() + 5
+    while time.time() < deadline and not any(f for _, f in b.bubble.frames):
+        time.sleep(0.02)
+
+    frames = list(b.bubble.frames)
+    check("开了气泡（没有退回一次性回复）", bool(frames) and not b.replies,
+          "replies=%r" % (b.replies[:1],))
+    check("首帧是起草 ack 且未收口",
+          bool(frames) and "起草判据" in frames[0][0] and frames[0][1] is False,
+          frames[0][0] if frames else "")
+    joined = "\n".join(c for c, _ in frames)
+    check("推了真实工具进度", "Read(app/bridge.py)" in joined,
+          joined.replace("\n", " | ")[:160])
+    check("最终帧收口且是判据草案",
+          bool(frames) and frames[-1][1] and "等待你确认" in frames[-1][0],
+          frames[-1][0][:50] if frames else "")
+    check("草案已进待确认", b._pending_get(("c1", 2)) is not None)
+
+    # 回调没带 reply_token：退回一次性回复（与 v2.1.0 一致）
+    b2 = StreamBridge(tempfile.mkdtemp())
+    b2._task_async("改一下 README", "c1", 2, "u1", "http://reply")
+    deadline = time.time() + 5
+    while time.time() < deadline and not b2.replies:
+        time.sleep(0.02)
+    check("没有 token ⇒ 退回一次性回复",
+          bool(b2.replies) and not b2.bubble.frames,
+          "replies=%d frames=%d" % (len(b2.replies), len(b2.bubble.frames)))
+
+
+def test_progress_idle_heartbeat():
+    print("· 进度心跳：起草允许「第 0 步」也报活；普通消息保持旧行为")
+    b = BubbleFake()
+    p = ProgressPump(b, "c1", 2, heartbeat_sec=0.1, idle_heartbeat=True)
+    time.sleep(0.35)
+    p.close()
+    check("第 0 步也补心跳",
+          any("已" in c for c, _ in b.frames), str(b.frames[:2]))
+
+    b2 = BubbleFake()
+    p2 = ProgressPump(b2, "c1", 2, heartbeat_sec=0.1)
+    time.sleep(0.35)
+    p2.close()
+    check("普通消息第 0 步不推", not b2.frames, str(b2.frames[:2]))
+
+
+def test_draft_stopped_message():
+    print("· 起草被 /stop 中断：如实说「已停止」，不说「模型没给出 JSON」")
+
+    class StopRunner(DraftStreamRunner):
+        def clone(self):
+            return StopRunner()
+
+        def run(self, prompt, session_id, cwd, on_progress=None, extra_env=None):
+            if on_progress:
+                on_progress("Read(x)", 1)
+            return {"text": "", "is_error": None, "stopped": True,
+                    "timed_out": False, "session_id": "s", "denials": [],
+                    "usage": None}
+
+    b = StreamBridge(tempfile.mkdtemp(), StopRunner())
+    b._task_async("改一下 README", "c1", 2, "u1", "http://reply",
+                  reply_token="tok-s")
+    deadline = time.time() + 5
+    while time.time() < deadline and not any(f for _, f in b.bubble.frames):
+        time.sleep(0.02)
+    final = b.bubble.frames[-1][0] if b.bubble.frames else ""
+    check("说明是用户停止", "已停止" in final and "/stop" in final, final[:60])
+    check("不说成 JSON 失败", "合法 JSON" not in final, final[:60])
+    check("没有留下待确认草案", b._pending_get(("c1", 2)) is None)
+
+
+def test_draft_timeout_budget():
+    print("· 起草预算：默认 90 秒，可用 CC_PLAN_TIMEOUT_SEC 覆盖")
+    tmp = tempfile.mkdtemp()
+    b = StreamBridge(tmp)
+    check("默认 90", b._plan_timeout() == 90, str(b._plan_timeout()))
+    os.environ["CC_PLAN_TIMEOUT_SEC"] = "120"
+    try:
+        check("覆盖生效", b._plan_timeout() == 120, str(b._plan_timeout()))
+        os.environ["CC_PLAN_TIMEOUT_SEC"] = "3"
+        check("下限 10", b._plan_timeout() == 10, str(b._plan_timeout()))
+    finally:
+        os.environ.pop("CC_PLAN_TIMEOUT_SEC", None)
+    check("恢复默认", b._plan_timeout() == 90)
+
+
+def test_execution_streams_progress():
+    print("· 执行阶段：气泡首帧说明「判据已冻结」（v2.1.1）")
+    tmp = tempfile.mkdtemp()
+    b = ExecStreamBridge(tmp)
+    b._do_job({"chatid": "c1", "chat_type": 2, "userid": "u1", "text": "x",
+               "req_id": "tok-9", "response_url": "http://r",
+               "ack": "✅ 判据已冻结（`t-1`），开始执行。"})
+    frames = list(b.bubble.frames)
+    check("开了气泡", bool(frames))
+    check("首帧是冻结回执",
+          bool(frames) and "判据已冻结" in frames[0][0],
+          frames[0][0] if frames else "")
+    check("没有退回「收到，处理中」",
+          not any("收到，处理中" in t for t in b.reported), str(b.reported[:2]))
+
+
 def main():
     print("== 合同模式 ==")
     test_extract_json()
@@ -700,6 +954,12 @@ def main():
     test_prompt()
     test_pending_ttl()
     test_task_start()
+    test_dispatch_passes_reply_token()
+    test_draft_streams_progress()
+    test_progress_idle_heartbeat()
+    test_draft_stopped_message()
+    test_draft_timeout_budget()
+    test_execution_streams_progress()
     test_token_gate_preflight()
     test_contract_caps_gate()
     test_ledger_unavailable()
