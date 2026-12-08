@@ -106,6 +106,35 @@ v1.0.0 之前那几条是补记的 —— 格式一致，但当时并不全。
 
 ## 七、版本记录
 
+### 2026-12-08 · **v2.1.2**（OpenCode 实例启动崩溃修复）
+
+**只跑 OpenCode 的实例起不来。** 两处启动缺陷，都在 `app/bridge.py`：
+
+- **认证检查误伤**：`ANTHROPIC_AUTH_TOKEN` 检查在 harness 解析之前无条件执行。
+  该变量只喂给 Claude 的 `Runner`；OpenCode 的 provider 凭据在它自己的配置/凭据库里
+  （`opencode auth login`）⇒ 只跑 OpenCode 的实例被挡在门外（systemd 无限重启）。
+  现在只对 `CC_HARNESS=claude` 检查。
+- **开审批就崩**：`cwd_checks` 原来只在 Claude 分支定义、却在外面被遍历；
+  `CC_APPROVAL=1` + OpenCode 会 `UnboundLocalError`（进程直接死）。
+  现在提前定义，dws 只读白名单循环明确留给 Claude。
+
+两处配套：
+
+- `CC_OPENCODE_MODEL` 留空时，启动日志会提示"默认模型可能被地区限制
+  （`provider.auth` / 403 / `RegionError`），建议显式写 provider/model"；只提示、不拒绝启动。
+- OpenCode 下不再生成 dws / lark-cli 的包装器 shim —— 它不继承那份 `PATH`，
+  原来那条"包装器已挂上"是假话。
+
+| 文件 | 能否整份替换 | 你要动脑的地方 |
+|---|---|---|
+| `app/bridge.py` | ⚠️ **需看** | 如果你改过 `main()` 里的认证检查 / gate / 审批自检，先 diff |
+| `.env.example` | ✅ | 只有 `CC_OPENCODE_MODEL` 的注释 |
+| `tools/test_bridge_startup.py` | ❌ 通常不抄 | 新增；绑定 `bridge.auth_gate_problem` 与 `main()` 的源码结构 |
+
+**兼容性**：Claude 实例行为不变；OpenCode 实例不再需要 `.env` 里的
+`ANTHROPIC_AUTH_TOKEN`。
+**回退**：`git checkout v2.1.1`（回退后只跑 OpenCode 的实例会重新起不来）。
+
 ### 2026-12-08 · **v2.1.1**（`/task` 流式进度）
 
 **`/task` 不再黑屏。** 起草阶段此前没有任何反馈（30~90 秒），超时也只能

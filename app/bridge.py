@@ -461,6 +461,20 @@ def demo_card(kind):
     }
 
 
+def auth_gate_problem(harness, inject):
+    """启动期的认证检查：返回要打印的错误文案，通过时返回空串。
+
+    ⚠️ **只对 Claude Code 生效**（v2.1.2）。`inject` 只喂给 `Runner`；OpenCode 的
+    provider 凭据在它自己的配置/凭据库里（`opencode auth login`），`OpencodeRunner`
+    既不接收 `inject`，`opencode serve` 也只继承 `os.environ`。对 OpenCode 强求
+    `ANTHROPIC_AUTH_TOKEN` 等于把只跑 OpenCode 的实例挡在启动之外（Pi 实测：
+    systemd 无限重启，日志只有这一条 ERROR）。
+    """
+    name = (harness or "claude").strip().lower()
+    if name in ("", "claude") and not (inject or {}).get("ANTHROPIC_AUTH_TOKEN"):
+        return ("桥的 .env 里没有 ANTHROPIC_AUTH_TOKEN。"
+                "因为用 --setting-sources 排掉了 user 设置，认证必须自带。")
+    return ""
 
 
 def main():
@@ -631,36 +645,47 @@ def main():
     # （那是另一个机器人的身份）。只透传 WECOM_CLI_*，别的变量不外泄。
     inject = {k: v for k, v in ENV.items()
               if k.startswith("ANTHROPIC") or k.startswith("WECOM_CLI_")}
+    # 执行 Agent 是插件（`CC_HARNESS`）。**先解析**：认证检查与闸门包装器都只对
+    # Claude 有意义 —— v2.1.2 之前认证检查无条件执行，把只跑 OpenCode 的实例
+    # 挡在启动之外（Pi 实测：systemd 无限重启）。
+    harness = (cfg("CC_HARNESS", "claude") or "claude").strip().lower()
+    problem = auth_gate_problem(harness, inject)
+    if problem:
+        log.error("%s", problem)
+        return 2
     # 闸门的**包装器**（v1）：把 dws / lark-cli 的 shim 垫到子进程 PATH 最前。
     # 谁调这两个 CLI 都先经过 `tools/gate_wrap.py`：只读直跑、要写就发卡等点击。
     # 同时注入 `CC_GATE_SHIM_DIR` —— hook 靠它区分"经过包装器（让路）"和
     # "绕过包装器（拒绝）"。关掉就写 `CC_GATE_SHIM=0`（这时回到 hook 自己判读写）。
     if cfg_bool("CC_GATE_SHIM", True):
-        try:
-            # 只为**装了的** CLI 生成 shim：没装的话让 shell 照常报 command not found，
-            # 不要凭空造出一个"存在但跑不动"的命令。
-            # 例外是 `GATE_SHIM_OWNED`（`wecom-bot`）：它本来就由本仓提供，
-            # 不生成就等于"这个手只存在于桥里"。
-            names = tuple(n for n in GATE_SHIM_NAMES
-                          if n in GATE_SHIM_OWNED or shutil.which(n))
-            if names:
-                write_gate_shims(names=names)
-                shim_dir = gate_shim_dir()
-                inject["CC_GATE_SHIM_DIR"] = shim_dir
-                inject["PATH"] = shim_dir + os.pathsep + (os.environ.get("PATH") or "")
-                log.info("[gate] 包装器已挂上：%s（%s 会先经过闸门）",
-                         shim_dir, " / ".join(names))
-            else:
-                log.info("[gate] 没有任何可包装的执行面 CLI，跳过包装器")
-        except Exception as e:                       # noqa: BLE001
-            # 生成不了就**不垫 PATH**（回到老行为），但要说出来 ——
-            # 静默失败会让人以为闸门挂着，其实一条命令都没经过它。
-            log.warning("[gate] 生成包装器 shim 失败（%s: %s）⇒ 不垫 PATH",
-                        type(e).__name__, e)
-    if not inject.get("ANTHROPIC_AUTH_TOKEN"):
-        log.error("桥的 .env 里没有 ANTHROPIC_AUTH_TOKEN。"
-                  "因为用 --setting-sources 排掉了 user 设置，认证必须自带。")
-        return 2
+        if harness not in ("", "claude"):
+            # `inject` 只喂给 `Runner`（Claude）；OpenCode 的拦截点是
+            # `permission.asked`（规则里 shell / write / edit 都是 ask），不经过 shim。
+            # 这里**不造** shim：造了也没人继承，日志却说"闸门已挂上" = 假安全感。
+            log.info("[gate] CC_HARNESS=%s：执行面拦截走 permission 规则，不挂 shim",
+                     harness)
+        else:
+            try:
+                # 只为**装了的** CLI 生成 shim：没装的话让 shell 照常报 command not found，
+                # 不要凭空造出一个"存在但跑不动"的命令。
+                # 例外是 `GATE_SHIM_OWNED`（`wecom-bot`）：它本来就由本仓提供，
+                # 不生成就等于"这个手只存在于桥里"。
+                names = tuple(n for n in GATE_SHIM_NAMES
+                              if n in GATE_SHIM_OWNED or shutil.which(n))
+                if names:
+                    write_gate_shims(names=names)
+                    shim_dir = gate_shim_dir()
+                    inject["CC_GATE_SHIM_DIR"] = shim_dir
+                    inject["PATH"] = shim_dir + os.pathsep + (os.environ.get("PATH") or "")
+                    log.info("[gate] 包装器已挂上：%s（%s 会先经过闸门）",
+                             shim_dir, " / ".join(names))
+                else:
+                    log.info("[gate] 没有任何可包装的执行面 CLI，跳过包装器")
+            except Exception as e:                   # noqa: BLE001
+                # 生成不了就**不垫 PATH**（回到老行为），但要说出来 ——
+                # 静默失败会让人以为闸门挂着，其实一条命令都没经过它。
+                log.warning("[gate] 生成包装器 shim 失败（%s: %s）⇒ 不垫 PATH",
+                            type(e).__name__, e)
 
     cc_cwd = cfg("CC_CWD", ROOT)
     # 私聊专用目录。留空 = 跟群聊共用 `CC_CWD`（老行为，原样兼容）。
@@ -697,7 +722,7 @@ def main():
     model_profiles = ModelProfiles(
         cfg("CC_MODEL_PROFILES") or os.path.join(ROOT, "data", "model_profiles.json"))
     # v2.1.0：执行 Agent 是插件（`CC_HARNESS`）。内核只认 `runner.caps()`。
-    harness = (cfg("CC_HARNESS", "claude") or "claude").strip().lower()
+    # （`harness` 在认证检查之前就已解析，见上。）
     if harness in ("", "claude"):
         runner = Runner(
             exe=cfg("CC_CLAUDE_EXE", os.path.expanduser(r"~\.local\bin\claude.exe")),
@@ -718,6 +743,13 @@ def main():
         )
     elif harness == "opencode":
         from core.harness_opencode import OpencodeRunner
+        # 留空 = 用 OpenCode 自己的默认模型；但"默认"是环境相关的（地区/账号限制），
+        # 实测有实例的默认模型在当前出口 IP 直接 403（provider.auth / RegionError）。
+        # 只提示、不拒绝启动：能跑就不该被拦，跑不通时要有一条能搜到的线索。
+        if not cfg("CC_OPENCODE_MODEL"):
+            log.warning("[main] CC_OPENCODE_MODEL 未设置 ⇒ 用 OpenCode 自身默认模型；"
+                        "若回复报 provider.auth / 403 / RegionError，请在 .env 里显式写 "
+                        "provider/model（例：deepseek/deepseek-flash）")
         runner = OpencodeRunner(
             exe=cfg("CC_OPENCODE_EXE", "opencode"),
             host=cfg("CC_OPENCODE_HOST", "127.0.0.1"),
@@ -781,15 +813,18 @@ def main():
         # 群聊那个目录，等于给私聊留一道"看起来有、实际不跑"的空闸门。
         # 闸门现在对**所有**人都启动（免卡用户也走 hook，只是不弹卡），
         # 所以私聊目录**无条件**一起检 —— 不再有"这条路上没闸门"的盲区。
+        # 这两个目录对**两种 harness** 都有意义，所以先在分支外算好。
+        # v2.1.2 之前它只在 Claude 分支里定义，而下面的白名单循环无条件使用 ——
+        # `CC_APPROVAL=1` + OpenCode 会在那里 UnboundLocalError（进程直接死）。
+        cwd_checks = [("群聊", cc_cwd)]
+        if cc_cwd_dm != cc_cwd:
+            cwd_checks.append(("私聊", cc_cwd_dm))
         if getattr(runner, "name", "claude") == "opencode":
             # OpenCode 的审批走 `permission.asked` 事件，不经过 Claude 的 hook。
             # 这里不跑 hook 自检；能否真正弹卡由适配器的会话权限规则保证。
             log.info("[approval] OpenCode harness：审批走 permission 事件，"
                      "跳过 Claude hook 自检")
         else:
-            cwd_checks = [("群聊", cc_cwd)]
-            if cc_cwd_dm != cc_cwd:
-                cwd_checks.append(("私聊", cc_cwd_dm))
             for label, d in cwd_checks:
                 ok_cfg, why_cfg = approval_configured(d, runner.sources)
                 ok_run, why_run = (False, "（静态检查没过，未执行）")
@@ -833,20 +868,26 @@ def main():
         # 命令级只读白名单（P1-1）到底加载到了没有。
         # ⚠️ 这行日志是"这次为什么一张卡都没弹"能不能被解释的前提：
         #    **白名单没加载**和**闸门没跑**，在聊天窗口里看起来一模一样（都没卡）。
-        for label, d in cwd_checks:
-            p = os.path.join(d, "interop", "dws_effects.json")
-            try:
-                with open(p, encoding="utf-8") as f:
-                    data = json.load(f)
-                table = data.get("commands") or {}
-                n = sum(1 for v in table.values()
-                        if v.get("effect") == "read"
-                        and v.get("confirmation") == "not_required")
-                log.info("[approval] %s 只读白名单：%d/%d 条可直放（快照 %s）",
-                         label, n, len(table), data.get("cli_version") or "?")
-            except Exception as e:
-                log.warning("[approval] %s 没读到只读白名单（%s：%s）⇒ 跨平台命令**全部弹卡**"
-                            "（安全，但会更吵）", label, p, e)
+        # 但它服务的是 Claude 的 dws 闸门（shim + hook）；OpenCode 没有这一层，
+        # 读出来只会误导（"白名单已加载" ≠ "OpenCode 会按它放行"）。
+        if getattr(runner, "name", "claude") == "opencode":
+            log.info("[approval] OpenCode harness：命令拦截由会话 permission 规则负责，"
+                     "不读 interop/dws_effects.json")
+        else:
+            for label, d in cwd_checks:
+                p = os.path.join(d, "interop", "dws_effects.json")
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        data = json.load(f)
+                    table = data.get("commands") or {}
+                    n = sum(1 for v in table.values()
+                            if v.get("effect") == "read"
+                            and v.get("confirmation") == "not_required")
+                    log.info("[approval] %s 只读白名单：%d/%d 条可直放（快照 %s）",
+                             label, n, len(table), data.get("cli_version") or "?")
+                except Exception as e:
+                    log.warning("[approval] %s 没读到只读白名单（%s：%s）⇒ 跨平台命令**全部弹卡**"
+                                "（安全，但会更吵）", label, p, e)
         # 打出来：这是两个平台最容易互相踩的地方（见上面那段注释）
         log.info("[approval] 决策目录 = %s（平台 %s 独占）", approval_dir, platform)
     elif approval_auto_users:
