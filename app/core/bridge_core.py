@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from datetime import datetime
 
 from common import (APPROVAL_POLL_SEC, PROGRESS_HEARTBEAT_SEC, cfg, cfg_int,
@@ -25,6 +26,7 @@ from core.model_store import valid_model_name
 from core.platform_switch import platform_list_text
 from core.exec_identity import describe as _exec_identity
 from core.harness_caps import HarnessCaps, legacy_caps
+from core.task_bus import Reassembler, split_text
 from core.text import _looks_like_resume_failure, safe_to_retry_resume
 
 # P3 语义稽核：**每任务最多 1 次**（契约 §9.4）。用进程级集合去重 ——
@@ -134,6 +136,67 @@ class ProgressPump:
         self._dirty.set()        # 让 wait 立刻返回
         if self._t.is_alive():
             self._t.join(timeout=knob("SEND_WAIT_SEC") + 2)
+
+
+class RemoteProgress:
+    """B 端进度 → `progress` 信封（节流版 `ProgressPump`）。
+
+    执行端**不发任何平台消息**（方案 §5）：进度只往总线回，由 A 端决定怎么显示。
+    节流口径与本地气泡一致：内容变了才推，最快 2 秒一帧；另有兜底心跳，
+    让 A 端在工具长时间运行时仍能看到"它还活着"。
+    """
+
+    MIN_SEC = 2.0
+
+    def __init__(self, send_fn, hb_sec=PROGRESS_HEARTBEAT_SEC):
+        self._send = send_fn
+        self._hb = float(hb_sec or 0)
+        self._stop = threading.Event()
+        self._dirty = threading.Event()
+        self._lock = threading.Lock()
+        self._desc = ""
+        self._tools = 0
+        self._last = 0.0
+        self._t = threading.Thread(target=self._loop, daemon=True,
+                                   name="remote-progress")
+        self._t.start()
+
+    def update(self, desc, n_tools=0):
+        with self._lock:
+            if desc == self._desc and int(n_tools or 0) == self._tools:
+                return
+            self._desc, self._tools = str(desc or ""), int(n_tools or 0)
+        self._dirty.set()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self._dirty.wait(timeout=1.0)
+            if self._stop.is_set():
+                return
+            now = time.time()
+            if now - self._last < self.MIN_SEC:
+                continue
+            with self._lock:
+                desc, n = self._desc, self._tools
+            if self._dirty.is_set():
+                self._dirty.clear()
+                self._last = now
+                self._emit("tool", desc, n)
+            elif self._hb and now - self._last >= self._hb:
+                self._last = now
+                self._emit("heartbeat", desc, n)
+
+    def _emit(self, kind, desc, n):
+        try:
+            self._send(kind, desc, n)
+        except Exception as e:                     # noqa: BLE001
+            log.warning("[bus] 远程进度发送失败（已忽略）：%s", e)
+
+    def close(self):
+        self._stop.set()
+        self._dirty.set()
+        if self._t.is_alive():
+            self._t.join(timeout=3)
 
 
 # 收下来的图片往哪放、能多大。放系统临时目录**而不是工作区**：
@@ -259,6 +322,461 @@ class CoreMixin:
 
     def _job_key(self, chatid, chat_type):
         return (chatid, chat_type)
+
+
+    # -- 跨设备总线（v2.2.0）--
+
+    def attach_bus(self, bus):
+        """挂上总线客户端。"""
+        self.bus = bus
+
+    def on_bus_envelope(self, env):
+        """总线 worker 线程里的入口。**别在这里做重活**：业务一律另起短线程。
+
+        为什么不能在这个线程里直接处理（M1 起）：
+          · `progress` 要更新平台气泡，可能等几秒回执；
+          · `stop` 要 `kill_current()`，最长等 5 秒进程退出。
+        占着 worker 线程做这些，后面的信封（包括心跳）全被堵住。
+        """
+        t = env.get("type")
+        frm = env.get("from")
+        if t == "hello":
+            b = env.get("body") or {}
+            # `ack` 必须打出来：每 30 秒会同时收到"对方心跳（False）"和
+            # "对方对我方心跳的回执（True）"两行，不打 ack 会看起来像双实例。
+            log.info("[bus] hello from %s version=%s harness=%s approval=%s ack=%s",
+                     frm, b.get("version") or "?", b.get("harness") or "?",
+                     b.get("approval"), b.get("ack"))
+            self._peer_seen(frm, b)
+            if not b.get("ack") and self.bus is not None:
+                # 只回一次 ack，别让两端互相回 hello 形成回环。
+                self.bus.publish(frm, "hello", body=self.bus.hello_body(ack=True))
+            return
+        if t in ("request", "accept", "progress", "result", "error", "stop"):
+            threading.Thread(target=self._remote_dispatch, args=(env,),
+                             daemon=True, name="bus-%s" % t).start()
+            return
+        log.info("[bus] 未知 type=%s from=%s task=%s，丢弃",
+                 t, frm, env.get("task_id") or "-")
+
+
+    # -- 跨设备任务（v2.2.0 M1）--
+
+    def _peer_seen(self, dev, body):
+        """记一下对端最近一次 hello（`/devices` 用）。"""
+        if not dev:
+            return
+        with self._remote_lock:
+            self._peer_info[dev] = {
+                "version": body.get("version") or "?",
+                "harness": body.get("harness") or "?",
+                "approval": bool(body.get("approval")),
+                "last": time.time(),
+            }
+
+    def _remote_dispatch(self, env):
+        t = env.get("type")
+        try:
+            if t == "request":
+                self._remote_on_request(env)
+            elif t == "stop":
+                self._remote_on_stop(env)
+            elif t == "accept":
+                self._remote_on_accept(env)
+            elif t == "progress":
+                self._remote_on_progress(env)
+            elif t == "result":
+                self._remote_on_result(env)
+            elif t == "error":
+                self._remote_on_error(env)
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[bus] 处理 %s 失败：%s", t, e)
+
+    # ---- A 端：发出与回收 ----
+
+    def _to_async(self, arg, chatid, chat_type, userid, response_url, req_id=""):
+        """`/to <dev> <text>`。在旁路线程里开气泡 + 发请求，别堵回调线程。"""
+        threading.Thread(
+            target=self._to_worker,
+            args=(arg, chatid, chat_type, userid, response_url, req_id),
+            daemon=True, name="to-cmd").start()
+
+    def _to_worker(self, arg, chatid, chat_type, userid, response_url, req_id):
+        try:
+            msg = self._to_command(arg, chatid, chat_type, userid, response_url,
+                                   req_id)
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[bus] /to 处理失败")
+            msg = "⚠️ 派发失败：%s: %s" % (type(e).__name__, e)
+        if msg:
+            self.plat_reply(response_url, msg)
+
+    def _to_command(self, arg, chatid, chat_type, userid, response_url, req_id):
+        """返回**要立刻回给用户的错误文案**；成功派发返回空串。"""
+        parts = (arg or "").strip().split(None, 1)
+        if len(parts) < 2 or not parts[1].strip():
+            return "用法：`/to <设备> <内容>`（设备列表见 `/devices`）"
+        dev, text = parts[0].strip().lower(), parts[1].strip()
+        if self.bus is None:
+            return "⚠️ 总线未启用（`CC_BUS=0`），无法派活。"
+        peers = [str(p).strip().lower() for p in (getattr(self.bus, "peers", []) or [])]
+        if dev not in peers:
+            return ("⚠️ 未知设备 `%s`。当前可派：%s"
+                    % (dev, "、".join(peers) or "（没有配置 CC_BUS_PEERS）"))
+
+        slot = (chatid, chat_type)
+        with self._job_lock:
+            cur = dict(self._current.get(slot) or {}) or None
+            running = len(self._current)
+            if cur is None and running < self.max_concurrent:
+                self._current[slot] = {"started": time.time(),
+                                       "text": "/to %s %s" % (dev, text[:60]),
+                                       "userid": userid, "chatid": chatid,
+                                       "remote": True}
+                take = True
+            else:
+                take = False
+        if not take:
+            if cur is not None:
+                waited = time.time() - float(cur.get("started") or time.time())
+                return ("⏳ **忙碌中**（本会话当前任务已跑 %.0f 秒），**本条已忽略**。\n\n"
+                        "> 要打断请发 `/stop`。" % waited)
+            return ("⏳ **忙碌中**（已有 %d 个会话在跑，上限 %d 个），**本条已忽略**。"
+                    % (running, self.max_concurrent))
+
+        tid = "rt-%s" % uuid.uuid4().hex[:12]
+        st = self.plat_open_bubble(req_id, chatid, chat_type) if req_id else None
+        first = "📡 已派给 `%s`，等待接受…" % dev
+        if st is not None:
+            r = st.send(first, finish=False)
+            if r.get("dead"):
+                st = None
+        if st is None:
+            self.plat_reply(response_url, first)
+
+        rec = {"task_id": tid, "peer": dev, "chatid": chatid,
+               "chat_type": chat_type, "userid": userid, "st": st,
+               "response_url": response_url, "started": time.time(),
+               "last_push": 0.0, "accepted": False, "reasm": None,
+               "timer": None}
+        with self._remote_lock:
+            self._remote_out[tid] = rec
+
+        ok = self.bus.publish(dev, "request", task_id=tid, body={
+            "text": text,
+            "conv": "%s:%s" % (chatid, chat_type),
+            "mode": "inherit",
+            "deadline_sec": int(self.remote_timeout_sec)})
+        if not ok:
+            self._remote_finish(tid, "❌ 发送失败（总线未连接）。")
+            return ""
+
+        t = threading.Timer(max(5.0, float(self.remote_timeout_sec)),
+                            self._remote_timeout, args=(tid,))
+        t.daemon = True
+        rec["timer"] = t
+        t.start()
+        log.info("[bus] 已派发 %s → %s（task=%s）", tid, dev, tid)
+        return ""
+
+    def _remote_timeout(self, tid):
+        with self._remote_lock:
+            rec = self._remote_out.get(tid)
+        if not rec:
+            return
+        log.warning("[bus] 远程任务超时 %s（%.0fs）⇒ 发 stop",
+                    tid, self.remote_timeout_sec)
+        if self.bus is not None:
+            self.bus.publish(rec["peer"], "stop", task_id=tid,
+                             body={"reason": "timeout"})
+        self._remote_finish(
+            tid, "⏱ 远程任务超时（%.0f 秒没有结果），已请求停止。"
+                 % float(self.remote_timeout_sec))
+
+    def _remote_bubble(self, rec, text):
+        """更新 A 端气泡（失败就退回主动推送下次再说，不抛）。"""
+        st = rec.get("st")
+        if st is None:
+            return
+        try:
+            r = st.send(text, finish=False)
+            if r.get("dead"):
+                rec["st"] = None
+        except Exception as e:                     # noqa: BLE001
+            log.warning("[bus] 更新远程气泡失败：%s", e)
+            rec["st"] = None
+
+    def _remote_finish(self, tid, text):
+        """A 端收口：关气泡 / 主动推送，并释放会话槽位。"""
+        with self._remote_lock:
+            rec = self._remote_out.pop(tid, None)
+        if not rec:
+            return
+        t = rec.get("timer")
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:                      # noqa: BLE001
+                pass
+        with self._job_lock:
+            self._current.pop((rec["chatid"], rec["chat_type"]), None)
+            self._runners.pop((rec["chatid"], rec["chat_type"]), None)
+        st = rec.get("st")
+        try:
+            if st is not None:
+                self._finish(st, rec["chatid"], rec["chat_type"], text)
+            else:
+                self.plat_send_chunks(rec["chatid"], rec["chat_type"], text)
+        except Exception as e:                     # noqa: BLE001
+            log.error("[bus] 远程结果没发出去 %s：%s", tid, e)
+
+    def _remote_on_accept(self, env):
+        tid = env.get("task_id") or ""
+        body = env.get("body") or {}
+        with self._remote_lock:
+            rec = self._remote_out.get(tid)
+        if not rec:
+            return
+        if not body.get("ok"):
+            self._remote_finish(tid, "❌ `%s` 拒绝：%s"
+                                     % (rec["peer"], body.get("reason") or "未知原因"))
+            return
+        rec["accepted"] = True
+        self._remote_bubble(rec, "✅ `%s` 已接受，执行中…" % rec["peer"])
+
+    def _remote_on_progress(self, env):
+        tid = env.get("task_id") or ""
+        body = env.get("body") or {}
+        with self._remote_lock:
+            rec = self._remote_out.get(tid)
+        if not rec:
+            return
+        now = time.time()
+        if now - float(rec.get("last_push") or 0) < 2.0:
+            return
+        rec["last_push"] = now
+        if (body.get("kind") or "") == "heartbeat":
+            self._remote_bubble(
+                rec, "⏳ `%s` 仍在执行（%ss）…"
+                     % (rec["peer"], int(body.get("elapsed") or 0)))
+        else:
+            self._remote_bubble(rec, "🛠 `%s`：%s"
+                                     % (rec["peer"], body.get("text") or "处理中"))
+
+    def _remote_on_result(self, env):
+        tid = env.get("task_id") or ""
+        body = env.get("body") or {}
+        with self._remote_lock:
+            rec = self._remote_out.get(tid)
+        if not rec:
+            return
+        parts = int(body.get("parts") or 1)
+        part = int(body.get("part") or 1)
+        text = body.get("text") or ""
+        if parts > 1:
+            if rec.get("reasm") is None:
+                rec["reasm"] = Reassembler()
+            text = rec["reasm"].add(tid, part, parts, text)
+            if text is None:
+                log.info("[bus] 结果分片 %s：%d/%d", tid, part, parts)
+                return
+        self._remote_finish(tid, text)
+
+    def _remote_on_error(self, env):
+        tid = env.get("task_id") or ""
+        body = env.get("body") or {}
+        with self._remote_lock:
+            rec = self._remote_out.get(tid)
+        if not rec:
+            return
+        self._remote_finish(tid, "❌ `%s` 报错：%s"
+                                 % (rec["peer"], body.get("reason") or "未知原因"))
+
+    def _remote_for_slot(self, chatid, chat_type):
+        """这个会话有没有在途的远程任务（`/stop` 用）。"""
+        with self._remote_lock:
+            for tid, rec in self._remote_out.items():
+                if (rec["chatid"], rec["chat_type"]) == (chatid, chat_type):
+                    return tid
+        return ""
+
+    def _remote_stop_task(self, tid):
+        """请求对端停止；返回对端名（无法发出时返回空串）。
+
+        ⚠️ 这里**不更新气泡**，只发信封 + 让 `/stop` 的被动回执告知用户。
+        原因是 `Stream.send` 会**持锁**等平台回执（最长 `SEND_WAIT_SEC`=15s）：
+        一旦那一帧没回执，不仅回执要排队，对端回停之后 `_remote_finish` 的
+        定稿帧也会被同一把锁挡住。2026-12-09 实测：18:06:36 发 stop →
+        18:06:51 才回 `/stop`、18:06:52 才收口气泡，前后 15 秒恰等于等待上限；
+        而且「⏹ 已请求停止」在气泡与回执里各出现一次。
+        ⇒ 停止请求只说一次（回执），最终结果由对端回停后的 `result` 收口。
+        """
+        with self._remote_lock:
+            rec = self._remote_out.get(tid)
+        if not rec or self.bus is None:
+            return ""
+        self.bus.publish(rec["peer"], "stop", task_id=tid,
+                         body={"reason": "user"})
+        log.info("[ctl] /stop 远程任务 %s → %s", tid, rec["peer"])
+        return rec["peer"]
+
+    # ---- B 端：接受、执行、回结果 ----
+
+    def _remote_refuse(self, to, tid, reason):
+        if self.bus is not None:
+            self.bus.publish(to, "accept", task_id=tid,
+                             body={"ok": False, "reason": reason})
+        log.warning("[bus] 拒绝远程任务 %s from=%s：%s", tid, to, reason)
+
+    def _remote_on_request(self, env):
+        tid = env.get("task_id") or ""
+        frm = env.get("from") or ""
+        body = env.get("body") or {}
+        text = (body.get("text") or "").strip()
+        if not (tid and frm and self.bus is not None):
+            return
+        if not text:
+            self._remote_refuse(frm, tid, "空请求")
+            return
+        # 执行端要弹审批卡，就必须知道卡片落在哪 —— 没配就别接，别让它静默跑。
+        if self.approval_dir:
+            tgt = (self.remote_approval_target or "").strip()
+            if not tgt or len(tgt.split("|")) != 3:
+                self._remote_refuse(frm, tid, "执行端未配置远程审批目标"
+                                             "（CC_REMOTE_APPROVAL_TARGET）")
+                return
+
+        ch, ct = "remote:%s" % frm, 9
+        with self._job_lock:
+            busy = ((ch, ct) in self._current
+                    or len(self._current) >= self.max_concurrent)
+            if not busy:
+                self._current[(ch, ct)] = {"started": time.time(),
+                                           "text": text[:60],
+                                           "userid": "remote:%s" % frm,
+                                           "chatid": ch, "remote": True}
+        if busy:
+            self._remote_refuse(frm, tid, "执行端忙碌，本条未接受")
+            return
+        self._attach_runner(ch, ct)
+        job = {"chatid": ch, "chat_type": ct, "userid": "remote:%s" % frm,
+               "text": text, "msgid": "", "req_id": "", "response_url": "",
+               "epoch": 0,
+               "remote": {"task_id": tid, "from": frm,
+                          "conv": body.get("conv") or "",
+                          "approval_target": (self.remote_approval_target or "").strip(),
+                          "started": time.time()}}
+        with self._remote_lock:
+            self._remote_in[tid] = (ch, ct)
+        try:
+            self._q.put_nowait(job)
+        except queue.Full:
+            with self._job_lock:
+                self._current.pop((ch, ct), None)
+                self._runners.pop((ch, ct), None)
+            with self._remote_lock:
+                self._remote_in.pop(tid, None)
+            self._remote_refuse(frm, tid, "执行端队列已满")
+            return
+        self.bus.publish(frm, "accept", task_id=tid, body={"ok": True})
+        log.info("[bus] 接受远程任务 %s from=%s：%s", tid, frm, text[:60])
+
+    def _remote_on_stop(self, env):
+        tid = env.get("task_id") or ""
+        with self._remote_lock:
+            loc = self._remote_in.get(tid)
+            if loc:
+                self._remote_stop_req.add(tid)
+        if not loc:
+            log.info("[bus] 收到 stop，但任务已结束或不存在：%s", tid)
+            return
+        killed, status = self._kill_job(*loc)
+        # 进程杀掉之后**必须**把同一个任务的待审批卡一并收口：否则进程已死、卡还
+        # "有效"，点「允许」会写进一条真的 allow（本地 2026-11-07 踩过，远程这条
+        # 2026-12-09 补上）。卡片落在执行端会话，匹配要按**任务槽位**，不是卡片会话。
+        closed = self._cancel_pending_approvals(*loc, why="远程任务已停止", slot=loc)
+        log.info("[bus] 远程 stop %s → killed=%s status=%s cards=%d",
+                 tid, killed, status, closed)
+
+    def _remote_forget(self, remote):
+        if not remote:
+            return
+        tid = remote.get("task_id") or ""
+        if not tid:
+            return
+        with self._remote_lock:
+            self._remote_in.pop(tid, None)
+            self._remote_stop_req.discard(tid)
+
+    def _remote_progress_send(self, job, kind, desc, n):
+        remote = job.get("remote") or {}
+        if self.bus is None or not remote.get("task_id"):
+            return
+        elapsed = max(0.0, time.time() - float(remote.get("started")
+                                               or time.time()))
+        self.bus.publish(remote.get("from"), "progress",
+                         task_id=remote["task_id"],
+                         body={"kind": kind, "text": desc,
+                               "step": int(n or 0),
+                               "elapsed": round(elapsed, 1)})
+
+    def _remote_chunks(self, text):
+        """按 `CC_BUS_MAX_BYTES` 给 `result.text` 分片（UTF-8 边界）。"""
+        text = text or ""
+        limit = 65536
+        if self.bus is not None:
+            limit = int(getattr(self.bus, "max_bytes", limit) or limit)
+        limit = max(256, limit - 1024)      # 给信封头留余量
+        if len(text.encode("utf-8")) <= limit:
+            return [text]
+        return split_text(text, limit)
+
+    def _remote_result(self, job, text, is_error=False, stopped=False):
+        """B 端把最终结果回给 A 端（分片）。**不碰任何平台发送**。"""
+        remote = job.get("remote") or {}
+        tid, peer = remote.get("task_id") or "", remote.get("from") or ""
+        if not (tid and peer and self.bus is not None):
+            log.warning("[bus] 远程结果无法回传（bus=%s task=%s peer=%s）",
+                        bool(self.bus), tid, peer)
+            return
+        parts = self._remote_chunks(text)
+        n = len(parts)
+        elapsed = max(0.0, time.time() - float(remote.get("started")
+                                               or time.time()))
+        for i, part in enumerate(parts, 1):
+            self.bus.publish(peer, "result", task_id=tid, body={
+                "text": part, "is_error": bool(is_error),
+                "stopped": bool(stopped), "elapsed": round(elapsed, 1),
+                "part": i, "parts": n})
+
+    def _job_finish_text(self, job, st, text, is_error=False, stopped=False):
+        """普通任务走平台；远程任务只回结果信封（执行端不刷屏）。"""
+        if job.get("remote"):
+            self._remote_result(job, text, is_error=is_error, stopped=stopped)
+            return
+        self._finish(st, job["chatid"], job["chat_type"], text)
+
+    def _devices_text(self):
+        if self.bus is None:
+            return "总线未启用（`CC_BUS=0`）。"
+        peers = list(getattr(self.bus, "peers", []) or [])
+        if not peers:
+            return "没有配置 `CC_BUS_PEERS`。"
+        now = time.time()
+        lines = ["**总线设备**", ""]
+        with self._remote_lock:
+            info = dict(self._peer_info)
+        for p in peers:
+            d = info.get(p)
+            if d and now - float(d.get("last") or 0) < 90:
+                lines.append("- `%s` 在线 · v%s · %s · 审批=%s"
+                             % (p, d.get("version") or "?",
+                                d.get("harness") or "?",
+                                "开" if d.get("approval") else "关"))
+            else:
+                lines.append("- `%s` 未见心跳（>90s）" % p)
+        lines += ["", "派活用：`/to <设备> <内容>`"]
+        return "\n".join(lines)
 
 
     def _attach_runner(self, chatid, chat_type):
@@ -1459,6 +1977,15 @@ class CoreMixin:
             self.plat_reply(response_url, "已开新会话：下一轮不会记得之前的内容。")
             return
         if cmd == "/stop":
+            # 本会话有在途远程任务 ⇒ 先请对端停止（本会话此时不可能同时在跑本地任务）。
+            tid = self._remote_for_slot(chatid, chat_type)
+            if tid:
+                peer = self._remote_stop_task(tid)
+                if peer:
+                    self.plat_reply(
+                        response_url,
+                        "⏹ 已请求停止 `%s` 上的任务，等对方回执。" % peer)
+                    return
             # v2.0.0 §5：`/stop` 和本地 `bridgectl stop` 走**同一条** `_stop_scope`。
             # 回执里带清单：停了什么、哪个没停住。措辞规则见 `_stop_ack_text`。
             # （里面仍然是"先收口待审批、再杀进程"，2026-11-07 那条不变量没变。）
@@ -2093,7 +2620,8 @@ class CoreMixin:
         }.get(mode, "")
 
 
-    def _approval_env(self, chatid, chat_type, userid, force_ask=False):
+    def _approval_env(self, chatid, chat_type, userid, force_ask=False,
+                      target_override="", slot=None):
         """这一轮要注入给 claude 子进程的环境变量（hook 靠它找目录 + 找会话）。
 
         **闸门永远在线**（2026-11-10 起，P1-2/P1-3）：只要开了审批，群聊私聊都注入。
@@ -2111,13 +2639,24 @@ class CoreMixin:
 
         v2.1.0：会话档位（`/mode`）在这一层落地，`force_ask=True` 用于**合同任务**
         —— 它必须无视会话档位与按人免卡，永远走审批卡。
+
+        v2.2.0 M1：`slot` 是**真正要停的那个任务槽位**。远程任务的卡片落在执行端
+        自己的会话（`target_override`），但进程跑在合成槽位 `("remote:<from>", 9)`；
+        不把槽位一起告诉轮询器，"点拒绝"就会去停执行端的**本地**会话（2026-12-09
+        真机实测：`拒绝 ⇒ 终止本轮任务 killed=False chat=<卡片会话>`，远程任务照跑）。
+        槽位作为第 4/5 段追加在目标后面，本地任务不传 `slot`，注入值与 v2.1.2 一致。
         """
         if not self.approval_dir:
             return None
+        target = target_override or f"{chatid}|{chat_type}|{userid}"
+        if slot:
+            target = "%s|%s|%s" % (target, slot[0], slot[1])
         e = {
             "CC_APPROVAL_DIR": self.approval_dir,
             "CC_APPROVAL_WAIT_SEC": str(int(self.approval_wait_sec or 120)),
-            "CC_APPROVAL_TARGET": f"{chatid}|{chat_type}|{userid}",
+            # 远程任务用 `CC_REMOTE_APPROVAL_TARGET`（卡片落在**执行端**的会话）；
+            # 本地任务仍按当前会话拼。
+            "CC_APPROVAL_TARGET": target,
         }
         if self.approval_allow:
             e["CC_APPROVAL_ALLOW"] = self.approval_allow
@@ -2230,8 +2769,51 @@ class CoreMixin:
             if info is not None:
                 info["resolved"] = True
 
-    def _cancel_pending_approvals(self, chatid, chat_type, why="任务已停止"):
-        """把某会话**所有还没处理**的审批请求按拒绝收口；能改卡就把卡也收掉。
+    @staticmethod
+    def _parse_approval_target(raw, rid=""):
+        """拆 `CC_APPROVAL_TARGET`：`chatid|chat_type|userid[|槽位chatid|槽位chat_type]`。
+
+        返回 `(chatid, chat_type, userid, slot)`；前 3 段缺任何一个返回 `None`
+        （调用方按"无目标"直接拒绝）。
+
+        v2.2.0 M1 起第 4/5 段是**任务槽位**，只有远程任务会带（见 `_approval_env`）；
+        缺省 `slot=None` ⇒ 按卡片会话处理，与 v2.1.2 等价。
+        """
+        parts = str(raw or "").split("|")
+        if len(parts) < 3 or not parts[0]:
+            return None
+        try:
+            chat_type = int(parts[1] or 2)
+        except (TypeError, ValueError):
+            chat_type = 2
+        slot = None
+        if len(parts) >= 5 and parts[3]:
+            try:
+                slot = (parts[3], int(parts[4] or 2))
+            except (TypeError, ValueError):
+                log.warning("[approval] 槽位字段非法 rid=%s target=%s",
+                            rid, "|".join(parts[:3]))
+        return parts[0], chat_type, parts[2], slot
+
+    @staticmethod
+    def _approval_matches(info, chatid, chat_type, slot=None):
+        """这条审批属于哪个**任务槽位**？
+
+        v2.2.0 M1：远程任务的卡片落在执行端自己的会话，进程却在合成槽位
+        `("remote:<from>", 9)`。传入 `slot` 时按槽位比；`info["slot"]` 缺省
+        （本地任务）就退回卡片会话 —— 与 v2.1.2 的判据完全等价。
+        """
+        if slot is not None:
+            want = tuple(slot)
+            return tuple(info.get("slot")
+                         or (info.get("chatid"), info.get("chat_type"))) == want
+        return (info.get("chatid"), info.get("chat_type")) == (chatid, chat_type)
+
+    def _cancel_pending_approvals(self, chatid=None, chat_type=None,
+                                  why="任务已停止", slot=None):
+        """把某个任务的**所有还没处理**的审批请求按拒绝收口；能改卡就把卡也收掉。
+
+        `slot` 给定时按任务槽位匹配（远程任务用），否则按卡片会话（本地，同 v2.1.2）。
 
         为什么 `/stop` 必须走这一步（2026-11-07 真机实测的漏洞）：
         停止只杀进程，请求文件与内存记录都还留着 ⇒ 那张卡在用户眼里仍然"有效"，
@@ -2248,7 +2830,7 @@ class CoreMixin:
             return 0
         with self._approval_lock:
             mine = [(rid, dict(v)) for rid, v in self._approvals.items()
-                    if (v.get("chatid"), v.get("chat_type")) == (chatid, chat_type)
+                    if self._approval_matches(v, chatid, chat_type, slot)
                     and not v.get("resolved")]
         done = 0
         for rid, info in mine:
@@ -2275,11 +2857,14 @@ class CoreMixin:
             log.info("[approval] %s ⇒ 同会话 %d 条待审批按拒绝收口", why, done)
         return done
 
-    def _deny_and_stop(self, chatid, chat_type, why="用户拒绝"):
+    def _deny_and_stop(self, chatid, chat_type, why="用户拒绝", slot=None):
         """点「拒绝」= **终止本轮任务**（用户 2026-11-05 拍板）。
 
         为什么不是"只拒这一次"：拒绝的语义是"这件事到此为止"。不停的话，模型会换个
         工具再来一次，用户就得对同一件事反复点拒绝 —— 实测就是这样，卡片一张接一张。
+
+        `slot` 给定时**按任务槽位**匹配与停机（远程任务：卡片在执行端会话，进程在
+        合成槽位）；否则按卡片会话（本地，同 v2.1.2）。
 
         三件事，顺序不能反：
           ① 把同会话里**还没处理**的请求一起按拒绝落盘（它们的 hook 才肯退出）；
@@ -2289,9 +2874,10 @@ class CoreMixin:
           ③ 停进程放到**旁路线程**：`kill_current` 最多等 5 秒，
              而卡片回调只有约 3 秒预算（飞书超时会判失败）。
         """
+        stop_key = tuple(slot) if slot else (chatid, chat_type)
         with self._approval_lock:
             mine = [(r, v) for r, v in self._approvals.items()
-                    if (v.get("chatid"), v.get("chat_type")) == (chatid, chat_type)]
+                    if self._approval_matches(v, chatid, chat_type, slot)]
         pending = [(r, v) for r, v in mine if not v.get("resolved")]
         for r, _v in pending:
             self._approval_decide(r, False, why)
@@ -2311,8 +2897,8 @@ class CoreMixin:
         if pending:
             log.info("[approval] 拒绝 ⇒ 同会话另外 %d 条待审批一并按拒绝处理",
                      len(pending))
-        self._stopped_by_deny[(chatid, chat_type)] = True
-        threading.Thread(target=self._stop_for_deny, args=(chatid, chat_type),
+        self._stopped_by_deny[stop_key] = True
+        threading.Thread(target=self._stop_for_deny, args=stop_key,
                          daemon=True, name="deny-stop").start()
 
     def _stop_for_deny(self, chatid, chat_type):
@@ -2390,8 +2976,8 @@ class CoreMixin:
             except Exception as e:
                 log.warning("[approval] 读请求失败 rid=%s: %s", rid, e)
                 continue
-            target = str(req.get("target") or "").split("|")
-            if len(target) < 3 or not target[0]:
+            parsed = self._parse_approval_target(req.get("target"), rid)
+            if parsed is None:
                 log.warning("[approval] 请求没带目标会话 rid=%s ⇒ 直接拒绝", rid)
                 # 记一笔（resolved + 不显示）：否则每 0.3 秒都会重新读一遍这个文件、
                 # 重新写一次拒绝，直到 hook 自己删掉 —— 纯噪音。
@@ -2403,10 +2989,11 @@ class CoreMixin:
                                             "req": req}
                 self._approval_decide(rid, False, "无目标")
                 continue
-            chatid, chat_type, userid = target[0], int(target[1] or 2), target[2]
+            chatid, chat_type, userid, slot = parsed
             with self._approval_lock:
                 self._approvals[rid] = {"chatid": chatid, "chat_type": chat_type,
                                         "userid": userid, "ts": time.time(),
+                                        "slot": slot,
                                         "tool": req.get("tool_name"),
                                         # `shown=False` = 已登记、**还没上屏**（排队中）
                                         "shown": False,
@@ -2631,13 +3218,20 @@ class CoreMixin:
             # ⇒ 整个 `job-*` 线程当场死掉，用户既没收到答案、也没收到"没发出去"。
             # 「报错的动作」不许再把线程带走：发不出去就只记日志。
             try:
-                self.plat_send_text(job["chatid"], job["chat_type"],
-                                   f"❌ 桥内部错误：{type(e).__name__}: {e}")
+                if job.get("remote"):
+                    self._remote_result(
+                        job, f"❌ 桥内部错误：{type(e).__name__}: {e}",
+                        is_error=True)
+                else:
+                    self.plat_send_text(job["chatid"], job["chat_type"],
+                                       f"❌ 桥内部错误：{type(e).__name__}: {e}")
             except Exception as e2:
                 log.error("[worker] 连报错都发不出去：%s: %s",
                           type(e2).__name__, e2)
         finally:
             self._q.task_done()
+            # 远程任务登记表跟着任务一起清（早退路径也覆盖到）。
+            self._remote_forget(job.get("remote"))
             # 占位必须在这里收：`_do_job` 有几条**提前 return**（空消息、目录不存在），
             # 那些路径不会走到它内部的清理，占位留着就会永久显示"忙碌中"。
             with self._job_lock:
@@ -2793,6 +3387,13 @@ class CoreMixin:
     def _do_job(self, job):
         chatid, chat_type, userid, text = (job["chatid"], job["chat_type"],
                                            job["userid"], job["text"])
+        remote = job.get("remote") or None
+        # B 端：stop 可能早于任务真正开跑（已 accept、还排在队列里）——
+        # 在这里拦住，别让一个已被取消的任务照样执行。
+        if remote and (remote.get("task_id") in self._remote_stop_req):
+            self._remote_result(job, "⏹ 已按请求停止（尚未开始执行）。",
+                                stopped=True)
+            return
         # 每轮开头清掉**本会话**"被拒绝终止"的标记：它只在**本轮**有意义，
         # 留着会把下一轮的 `/stop` 也报成"已拒绝"。
         self._stopped_by_deny.pop((chatid, chat_type), None)
@@ -2805,7 +3406,7 @@ class CoreMixin:
         # `job["ack"]`：合同任务执行阶段用它说明"判据已冻结"，普通消息仍是"收到"。
         ack = job.get("ack") or "收到，处理中…"
         st = self.plat_open_bubble(job["req_id"], chatid, chat_type) if job.get("req_id") else None
-        if st is None:
+        if st is None and remote is None:
             log.warning("[stream] 回调没带 req_id ⇒ 退回 response_url + 主动推送")
             self.plat_reply(job.get("response_url") or "", ack)
 
@@ -2822,12 +3423,13 @@ class CoreMixin:
                                                  job.get("image_aeskey") or "")
             if not prompt:
                 log.warning("[img] 取图失败：%s", why)
-                self._finish(st, chatid, chat_type, f"❌ 图片没能取下来：{why}")
+                self._job_finish_text(job, st, f"❌ 图片没能取下来：{why}",
+                                      is_error=True)
                 return
             text = prompt
 
         if not text.strip():
-            self._finish(st, chatid, chat_type, "（空消息，未执行）")
+            self._job_finish_text(job, st, "（空消息，未执行）")
             return
 
         session_id, cwd = self._session_for(chatid, chat_type, userid)
@@ -2836,8 +3438,10 @@ class CoreMixin:
             # 用户没预期的仓库里动手，比报错危险得多。
             key = "CC_CWD_DM" if cwd == self.cc_cwd_dm and self.cc_cwd_dm != self.cc_cwd \
                 else "CC_CWD"
-            self._finish(st, chatid, chat_type,
-                         f"❌ 启动目录不存在：`{cwd}`\n> 请检查 `.env` 的 `{key}`")
+            self._job_finish_text(
+                job, st,
+                f"❌ 启动目录不存在：`{cwd}`\n> 请检查 `.env` 的 `{key}`",
+                is_error=True)
             return
 
         with self._job_lock:
@@ -2850,6 +3454,12 @@ class CoreMixin:
         if runner is None:      # 直接调 `_do_job` 的路径（老单测）兜底
             runner = self._attach_runner(chatid, chat_type)
         runner.clear_stop()
+        # B 端：stop 可能恰好落在"入队检查之后、进程启动之前"这段窗口里。
+        # `clear_stop()` 会把 runner 上的停止位清掉，所以这里**再查一次登记表**。
+        if remote and (remote.get("task_id") in self._remote_stop_req):
+            self._remote_result(job, "⏹ 已按请求停止（尚未开始执行）。",
+                                stopped=True)
+            return
 
         # v2.0.0 账本：合同任务在冻结时已经写好行；普通消息写一行**轻账本**
         # （前 200 字 + 全文 sha256）。轻账本 fail-open —— 记不了账也照常跑。
@@ -2861,10 +3471,12 @@ class CoreMixin:
         if not task_id and light_led is not None:
             try:
                 light_id = new_task_id()
+                actor = ("remote:%s" % remote["from"]) if remote \
+                    else self._actor_name()
                 light_led.create_task(
                     light_id, chatid, chat_type, userid, "light",
                     text[:LIGHT_TEXT_CLIP], criteria.sha256_text(text),
-                    actor=self._actor_name(), cwd=cwd, status="running")
+                    actor=actor, cwd=cwd, status="running")
                 light_led.add_event(light_id, "task_started")
             except Exception as e:                 # noqa: BLE001
                 log.error("[ledger] 轻账本写不进去（%s）—— 任务照常跑", e)
@@ -2884,11 +3496,17 @@ class CoreMixin:
         #   没气泡 ⇒ 退回那条只看时间的定时文案 —— 没有气泡就没地方显示进度，
         #            主动推送一条"还在跑"已经是能做到的全部。
         pump = None
+        rp = None
         if st is not None:
             pump = ProgressPump(st, chatid, chat_type,
                                 heartbeat_sec=self.progress_hb_sec)
+        elif remote is not None:
+            # 远程任务没有气泡：进度只回总线（A 端显示），**不碰平台发送**。
+            rp = RemoteProgress(
+                lambda kind, desc, n: self._remote_progress_send(job, kind, desc, n),
+                hb_sec=self.progress_hb_sec or PROGRESS_HEARTBEAT_SEC)
         timer = None
-        if st is None and self.progress_sec > 0:
+        if st is None and remote is None and self.progress_sec > 0:
             def _progress():
                 self.plat_send_text(chatid, chat_type,
                                    f"⏳ 还在跑（已 {self.progress_sec} 秒）…")
@@ -2912,11 +3530,18 @@ class CoreMixin:
         keeper = None
         task_closed = False
         try:
-            cb = pump.update if pump else None
+            cb = pump.update if pump else (rp.update if rp else None)
             # 审批环境变量只在开了审批时才传（没开就别给 runner 加无关参数）。
             # v2.1.0：合同任务 `force_ask=True` —— 会话档位与按人免卡都不能削弱合同。
-            aenv = self._approval_env(chatid, chat_type, userid,
-                                      force_ask=bool(task_id))
+            # 远程任务：审批必须**强制走卡**（忽略执行端会话档位与按人免卡），
+            # 且卡片落在执行端配置的 `CC_REMOTE_APPROVAL_TARGET`。
+            aenv = self._approval_env(
+                chatid, chat_type, userid,
+                force_ask=bool(task_id) or bool(remote),
+                target_override=(remote or {}).get("approval_target", ""),
+                # 远程任务：把真正的任务槽位（合成会话）随目标一起告诉轮询器，
+                # 否则"点拒绝"停不到这个任务（2026-12-09 真机实测）。
+                slot=(chatid, chat_type) if remote else None)
             if aenv:
                 # 注入了审批环境 ≠ 真的会弹卡：hook 是挂在**这个 cwd** 的
                 # settings 里的。没有就当场报出来，别让它静默放行。
@@ -2974,6 +3599,9 @@ class CoreMixin:
             if pump:
                 pump.close()
                 pump = None
+            if rp:
+                rp.close()
+                rp = None
             light_status = task_flow.task_status_from_run(res)
             self._report(job, res, cwd, session_id, note, st)
             # 合同任务：**桥**求值 + 发判据回执（放在正文之后，别抢正文的位置）。
@@ -2985,8 +3613,9 @@ class CoreMixin:
             log.exception("[job] 任务异常: %s", e)
             # 同 `_run_job_slot` 那条：**报错回执自己失败，只能记日志**。
             try:
-                self._finish(st, chatid, chat_type,
-                             f"❌ 桥内部错误：{type(e).__name__}: {e}")
+                self._job_finish_text(
+                    job, st, f"❌ 桥内部错误：{type(e).__name__}: {e}",
+                    is_error=True)
             except Exception as e2:
                 log.error("[job] 报错回执也没发出去：%s: %s",
                           type(e2).__name__, e2)
@@ -3004,6 +3633,8 @@ class CoreMixin:
             if pump:
                 # 异常路径也必须收口，否则它会在 `_worker` 那条兜底推送之后继续发帧
                 pump.close()
+            if rp:
+                rp.close()
             if timer:
                 timer.cancel()
             if latch:
@@ -3022,6 +3653,9 @@ class CoreMixin:
 
     def _report(self, job, res, cwd, session_id, note="", st=None):
         chatid, chat_type = job["chatid"], job["chat_type"]
+        if job.get("remote"):
+            self._report_remote(job, res, cwd, session_id, note)
+            return
         if res.get("fatal"):
             self._finish(st, chatid, chat_type, "❌ " + res["text"],
                          since=job.get("_side0"))
@@ -3068,6 +3702,42 @@ class CoreMixin:
                          job.get("epoch"), self._epoch_of(chatid, job["userid"]))
             else:
                 self.store.save_session(chatid, job["userid"], res["session_id"], cwd)
+
+
+    def _report_remote(self, job, res, cwd, session_id, note=""):
+        """B 端结果回传：文案与 `_report` 同源，但**只走总线**，不碰平台。"""
+        if res.get("fatal"):
+            self._remote_result(job, res["text"], is_error=True)
+            return
+        if res["timed_out"]:
+            msg = (f"⏱ 执行端超时（{self.runner.timeout}s）—— 结果未知，"
+                   f"请先核实实际状态再重试。")
+        elif res["stopped"]:
+            # 按**任务槽位**读"是不是被拒绝终止的"（远程任务的槽位是合成键）。
+            if self._stopped_by_deny.pop((job["chatid"], job["chat_type"]), False):
+                msg = ("🚫 已拒绝，本轮任务已停止。\n"
+                       "> 这次调用没有执行，后面的步骤也不会再问。")
+            else:
+                msg = "⏹ 已按请求停止（进程树已清理）。"
+        elif res["is_error"]:
+            msg = (f"❌ 执行出错（subtype=`{res['subtype']}`，rc={res['rc']}）\n\n"
+                   f"```\n{(res['text'] or '（无输出）')[:3000]}\n```")
+        else:
+            msg = res["text"] or "（无文本输出）"
+        if res["denials"]:
+            names = ", ".join(sorted({d.get("tool_name", "?")
+                                      for d in res["denials"]}))
+            msg += f"\n\n> ⚠️ 执行端权限拦截：{names}"
+        if res.get("usage_footer"):
+            msg += res["usage_footer"]
+        self._remote_result(job, note + msg,
+                            is_error=bool(res["is_error"] or res.get("fatal")),
+                            stopped=bool(res["stopped"]))
+        # 远程会话同样按 origin 落库：同一 origin 的后续请求可续接。
+        if res.get("session_id"):
+            chatid, userid = job["chatid"], job["userid"]
+            if job.get("epoch", 0) == self._epoch_of(chatid, userid):
+                self.store.save_session(chatid, userid, res["session_id"], cwd)
 
     # -- 主循环 --
 
@@ -3168,6 +3838,17 @@ class CoreMixin:
                 or lowered.startswith("/mode\t")):
             self.plat_reply(response_url, self._mode_cmd(
                 text.strip()[len("/mode"):].strip(), chatid, chat_type, userid))
+            return
+        # `/to <dev> …`：派活到另一台设备（v2.2.0 M1）。不进本地任务队列。
+        if (lowered == "/to" or lowered.startswith("/to ")
+                or lowered.startswith("/to\t")):
+            self._to_async(text.strip()[len("/to"):].strip(),
+                           chatid, chat_type, userid, response_url,
+                           inc.get("reply_token") or "")
+            return
+        # `/devices`：总线对端与最近一次 hello 的版本/审批状态。
+        if lowered == "/devices":
+            self.plat_reply(response_url, self._devices_text())
             return
 
         # —— 合同模式（v2.0.0）：只在**这个会话真的有待确认草案**时拦 1/2/3 ——
@@ -3360,7 +4041,9 @@ class CoreMixin:
             if not allow:
                 # 拒绝 = 终止本轮（见 `_deny_and_stop`）。放在**改卡之后**：
                 # 卡片先变成「已拒绝」，用户立刻看到反馈，然后才去停进程。
-                self._deny_and_stop(chatid, chat_type)
+                # `slot`：远程任务的卡片在执行端会话，进程却在合成槽位 ——
+                # 必须按槽位停，否则会杀掉执行端不相干的本地任务（2026-12-09 实测）。
+                self._deny_and_stop(chatid, chat_type, slot=info.get("slot"))
             return
         log.info("[card] 未知 event_key=%r，忽略", key)
 

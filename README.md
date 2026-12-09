@@ -149,8 +149,11 @@ Agent 不会跟着消失 —— 它也**没有把"自己是谁"押在某一家�
 > 换成 macOS、换成 Codex、DeepSeek Harness 或任何能跑命令的 Agent，
 > **约定照用，接入步骤要照官方教程重走一遍** —— 我们只写了官方没覆盖的入站与交互这一段。
 >
-> 🐧 **Linux 这条也要说清楚**：同一套最小闭环在**树莓派**上同样跑通了（连开机自启），
-> 只是那边用的是另一套 Agent 实现与系统服务自启，不是本仓的 Windows 脚本。
+> 🐧 **Linux 这条也要说清楚**：同一套闭环不只在 Windows 跑通 —— **树莓派 5（8G）和 2G 的树莓派
+> 都实际部署过**，Claude Code 与 OpenCode 两种 harness 都接入过我们的控制面（仓库带 systemd
+> 自启脚本）。这次 v2.2.0 的「跨设备派活」本身就是实证：一端是 Windows 的 Claude Code，
+> 另一端就是 Linux 树莓派上的 Claude Code。部署过程不比 Windows 难，甚至更顺 ——
+> 2G 那台是用 OpenCode 接入的，接入过程中还反过来给我们提了 `/mode` 的改进。
 > 平台相关的那几处（自启、单实例、进程树）按你的系统替换即可 ——
 > **而且可以直接让 Agent 陪你搭**：把这份约定交给它，它会照着你的系统补。
 >
@@ -227,15 +230,15 @@ Agent 不会跟着消失 —— 它也**没有把"自己是谁"押在某一家�
 ```bash
 python -m venv .venv
 .venv\Scripts\activate            # macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt   # requests + websocket-client + pycryptodome
+pip install -r requirements.txt   # requests + websocket-client + pycryptodome（+ paho-mqtt）
 
 cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、ANTHROPIC_*
 .venv\Scripts\python.exe -X utf8 app\bridge.py
 ```
 
-- 依赖只有三个第三方包（`pycryptodome` 只用来解**加密的图片**；不装它文本照常，图片会明确报错）。
-  其余全是标准库。**Windows 实测**；Linux 树莓派上同一套控制面闭环
-  也已跑通（自启用的是系统服务，不是本仓脚本）；macOS 协议层同样通用，自启需自己换一套 ——
+- 依赖只有四个第三方包（`pycryptodome` 只用来解**加密的图片**；`paho-mqtt` 只在开跨设备总线时用 ——
+  不装它们文本照常，对应能力会明确报错）。其余全是标准库。**Windows 与 Linux 树莓派都实测跑通**
+  （Linux 自启用仓库里的 `deploy/install-service.sh`）；macOS 协议层同样通用，自启需自己换一套 ——
   已有用户自述在 macOS 上接入成功（[反馈原文](docs/feedback/README.md)）。
 - **默认是只读档**（`dontAsk`）：能问答、能读代码，**不会动你的机器**。
   要让 Agent 真干活，显式改 `CC_PERMISSION_MODE` —— 见「[权限](#权限三种形态一个开关)」。
@@ -255,7 +258,7 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 
 **群聊 + 私聊都通**；流式气泡、模板卡片、审批卡片都已**真机验收**；
 [`tools/test_phase1.py`](tools/test_phase1.py) 里 339 项检查（含会真调一次模型的那几项）全过；
-另有 10 个专项套件（闸门 / 平台切换 / 模型 / 分片 …）同批全绿 —— 都可以自己复跑。
+另有 20 多个专项套件（闸门 / 平台切换 / 模型 / 分片 / 跨设备信封 …）同批全绿 —— 都可以自己复跑。
 
 | 能力 | 说明 |
 |---|---|
@@ -275,6 +278,7 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 | **审批卡片** | `Bash`/`Write`/`Edit` 先发「允许 / 拒绝」，点了才执行；只读直放。**仅全自动档位下有效**；开启后群聊 + 私聊都挂卡，**免不免卡按发消息的人**（`CC_APPROVAL_AUTO_USERS`） |
 | 常驻 | 登录自启、单实例、看门狗自愈、日志保留 14 天、运行期间不睡眠 |
 | 企业能力 | 邮件 / 文档 / 表格 / 日程 / 会议 / 待办 / 微盘 / 通讯录 / 读 7 天群历史 —— **由官方 `wecom-cli` 提供**，本仓零代码接入 |
+| 👥 ⇄ 👥 **跨设备派活（v2.2.0）** | `/to <设备> <内容>` 把**普通任务**交给另一台桥执行，进度与结果回到本窗口；`/devices` 看谁在线；执行端**强制弹审批卡**、卡在它自己的窗口；`/stop` 可远程停。两端要接同一个 MQTT broker（mTLS + 逐主题 ACL，见教程 §6.13）。**合同任务不跨设备**（M2）；离线不排队、明确超时 |
 | 设备总线 | MQTT / HTTP 控端侧设备 —— **在数据面那个仓**（[`Agent-Ops-Edge-Hub`](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub)），不在本仓库 |
 | 多 Agent 同群 | 多个机器人同处一群、`@` 谁谁干活、互不串台 —— **形态成立**（已在同一群里用过） |
 

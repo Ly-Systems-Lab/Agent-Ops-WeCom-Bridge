@@ -1,5 +1,7 @@
-# 桥只有三个第三方依赖，其余全部是标准库（argparse/json/logging/os/queue/re/sqlite3/
-# subprocess/sys/tempfile/threading/time/uuid/datetime/hashlib/urllib）。
+# 桥的第三方依赖：requests / websocket-client / pycryptodome / paho-mqtt，
+# 其余全部是标准库（argparse/json/logging/os/queue/re/sqlite3/subprocess/sys/
+# tempfile/threading/time/uuid/datetime/hashlib/urllib）。
+# paho-mqtt 只在 `CC_BUS=1`（跨设备总线）时 import；不开总线的实例用不到它。
 #
 # 实测版本（Windows 11 + Python 3.14.6）：requests 2.34.2 / websocket-client 1.9.2 /
 #     pycryptodome 4.3.0（2026-11-12）
@@ -14,3 +16,7 @@ pycryptodome>=3.18
 # 企微 / Slack 文本入口一条都不受影响 —— 所以**故意不进上面的必需项**。
 # 装：pip install "lark-oapi>=1.7"（纯 Python 包，无需编译）
 # lark-oapi>=1.7
+
+# 跨设备任务信封（CC_BUS=1，v2.2.0）。**只在开启总线时 import** ——
+# 不开总线的实例装不装都不影响启动；CC_BUS=1 而没装时，启动会明确告诉你缺它。
+paho-mqtt>=2.0,<3

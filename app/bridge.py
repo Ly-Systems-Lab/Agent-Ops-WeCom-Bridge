@@ -166,6 +166,22 @@ class _BridgeCommon(CoreMixin):
         self.platform_switcher = platform_switcher
         # 控制目录（core/control.py）。留空 = 不启用这条路。
         self.control_dir = control_dir or ""
+        # 跨设备总线（v2.2.0）。None = 未启用；由 `attach_bus()` 挂上。
+        self.bus = None
+        # 跨设备任务（v2.2.0 M1）。
+        # `CC_REMOTE_TIMEOUT_SEC` 必须**大于**执行端自己的 `CC_TIMEOUT_SEC`，
+        # 否则 A 端会先判超时、把还在正常执行的任务 stop 掉。
+        try:
+            self.remote_timeout_sec = float(cfg("CC_REMOTE_TIMEOUT_SEC") or 660)
+        except (TypeError, ValueError):
+            self.remote_timeout_sec = 660.0
+        self.remote_approval_target = (cfg("CC_REMOTE_APPROVAL_TARGET")
+                                       or "").strip()
+        self._remote_out = {}      # A 端：task_id -> 在途记录
+        self._remote_in = {}       # B 端：task_id -> (chatid, chat_type)
+        self._remote_stop_req = set()
+        self._remote_lock = threading.Lock()
+        self._peer_info = {}       # dev -> {version, harness, approval, last}
         self._control_inbox = None
         self._control_dead = False     # 建不出目录时置位，别让看门狗每 20 秒重撞一次
         # 证据库（v2.0.0）。**懒打开**：没配置控制目录（老单测 / 特殊实例）就不建，
@@ -1070,6 +1086,50 @@ def main():
         bridge.stop_bot()
         return 0 if ok else 1
 
+    # 跨设备总线（v2.2.0 M0）。**默认关**：CC_BUS=0 时这一段一个字都不执行，
+    # 也不 import paho —— 与 v2.1.2 的行完全一致。
+    # ⚠️ 放在 `--send-test` 的早退之后：探针命令不该顺带连 broker。
+    bus = None
+    if cfg_bool("CC_BUS", False):
+        from core.task_bus import BusClient, config_problem
+        bus_peers = [x.strip() for x in (cfg("CC_BUS_PEERS") or "").split(",")
+                     if x.strip()]
+        bus_problem = config_problem(
+            cfg("CC_DEVICE_ID"), cfg("CC_BUS_HOST"), bus_peers,
+            cfg_int("CC_BUS_PORT", 8883),
+            ca=cfg("CC_BUS_CA"), cert=cfg("CC_BUS_CERT"),
+            keyfile=cfg("CC_BUS_KEYFILE"))
+        if bus_problem:
+            log.error("[bus] %s —— 拒绝启动（CC_BUS=1）", bus_problem)
+            return 2
+        bus = BusClient(
+            device_id=cfg("CC_DEVICE_ID"), peers=bus_peers,
+            host=cfg("CC_BUS_HOST"), port=cfg_int("CC_BUS_PORT", 8883),
+            user=cfg("CC_BUS_USER"), password=cfg("CC_BUS_PASS"),
+            ca=cfg("CC_BUS_CA"), cert=cfg("CC_BUS_CERT"),
+            keyfile=cfg("CC_BUS_KEYFILE"),
+            qos=cfg_int("CC_BUS_QOS", 1),
+            heartbeat_sec=cfg_int("CC_BUS_HEARTBEAT_SEC", 30),
+            max_bytes=cfg_int("CC_BUS_MAX_BYTES", 65536),
+            dedupe_sec=cfg_int("CC_BUS_DEDUPE_SEC", 600),
+            on_envelope=bridge.on_bus_envelope,
+            version=read_version(), harness=harness,
+            approval=cfg_bool("CC_APPROVAL", False))
+        # 先挂上再启动：`on_connect` 会立刻发 hello，回 hello 时要用到 `self.bus`。
+        bridge.attach_bus(bus)
+        try:
+            bus.start()
+        except Exception as e:                       # noqa: BLE001
+            # 配置/依赖问题 ⇒ 拒绝启动；**网络不通不在这里**（connect_async
+            # 不阻塞，paho 在后台重连）。别让 broker 掉线把聊天一起带走。
+            try:
+                bus.stop()
+            except Exception:                        # noqa: BLE001
+                pass
+            log.error("[bus] 启动失败：%s: %s —— 拒绝启动（CC_BUS=1）",
+                      type(e).__name__, e)
+            return 2
+
     # 就绪凭据：**所有会"拒绝启动"的检查都过了**才写（凭据 / 白名单 / 依赖 /
     # 审批两道自检 / cwd_dm 存在）。切换的看守窗口拿它当"新进程起得来"的判据 ——
     # 既不依赖退出码（venv 的 pythonw 只是个启动器），也不看"感觉连上了"。
@@ -1085,6 +1145,9 @@ def main():
     except KeyboardInterrupt:
         log.info("[main] 退出")
         bridge.plat_stop()
+    finally:
+        if bus is not None:
+            bus.stop()
     return 0
 
 
