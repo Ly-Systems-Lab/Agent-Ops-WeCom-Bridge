@@ -1119,6 +1119,11 @@ def main():
         bridge.attach_bus(bus)
         try:
             bus.start()
+            # A 端远程任务的等待上限只在 `Bridge.__init__` 读一次；改了 `.env`
+            # 不重启不生效。启动时打印，排障时一眼排除"改了但没重启"
+            # （2026-12-11 真机就这么白测过一轮）。
+            log.info("[bus] 远程超时 = %.0fs（CC_REMOTE_TIMEOUT_SEC，"
+                     "须大于执行端 CC_TIMEOUT_SEC）", bridge.remote_timeout_sec)
         except Exception as e:                       # noqa: BLE001
             # 配置/依赖问题 ⇒ 拒绝启动；**网络不通不在这里**（connect_async
             # 不阻塞，paho 在后台重连）。别让 broker 掉线把聊天一起带走。

@@ -186,9 +186,13 @@ class _RunState:
         allow = decision == "allow"
         if not allow:
             with self._lock:
-                self.denials.append("%s: %s" % (
-                    req["tool_name"],
-                    _short(json.dumps(data.get("resources") or [], ensure_ascii=False), 120)))
+                # 形状必须与 Claude 的 `permission_denials` 一致（dict）：
+                # 内核按 `tool_name` 汇总回执。v2.1.x 这里给的是字符串，
+                # v2.2.0 真机上一点「拒绝」就 `'str' object has no attribute 'get'`。
+                self.denials.append({
+                    "tool_name": req["tool_name"],
+                    "tool_input": req["tool_input"],
+                })
         self._reply(per_id, "once" if allow else "reject")
         log.info("[opencode] 审批 rid=%s 决定=%s", rid, "allow" if allow else "deny")
         for suffix in (".req.json", ".decision", ".seen"):
@@ -202,6 +206,13 @@ class _RunState:
             self.server.call("POST", "/api/session/%s/permission/%s/reply"
                              % (self.sid, per_id), {"decision": decision})
         except Exception as e:                     # noqa: BLE001
+            why = str(e)
+            # `/stop` 的 interrupt 会先把服务端的待审批请求清掉，我们这条迟到的
+            # reject 打过去就是 404 PermissionNotFoundError —— **预期结果**，
+            # 不是闸门故障（2026-12-11 真机：卡片与回执都对，日志里却一行 ERROR）。
+            if "PermissionNotFoundError" in why or "HTTP 404" in why:
+                log.info("[opencode] 审批 %s 已随停止消失（reply 404，忽略）", per_id)
+                return
             log.error("[opencode] 回复审批失败 %s：%s", per_id, e)
 
 
@@ -505,6 +516,12 @@ class OpencodeRunner:
                 self._server.call("POST", "/api/session/%s/interrupt" % sid)
             with self._lock:
                 stopped = self._stopped
+            # OpenCode 在「权限被拒绝」时会自己把执行标成 interrupted，而桥那支
+            # 「拒绝 ⇒ 停止」的线程可能晚一拍才置 `_stopped`（2026-12-10 真机：
+            # 回执被误报成「执行出错 subtype=interrupted」，用户看不到「已拒绝」）。
+            # interrupted 就是"本轮被中断"，一律按 stopped 回报；超时另算。
+            if state.terminal == "interrupted" and not timed_out:
+                stopped = True
             dur = round(time.time() - t0, 1)
             text = self._server.latest_text(sid)
             ok = state.terminal == "succeeded" and not timed_out and not stopped

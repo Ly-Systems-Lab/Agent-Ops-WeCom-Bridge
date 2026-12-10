@@ -448,6 +448,124 @@ def test_report_remote_deny_text():
     text = f.bus.sent[-1]["body"]["text"]
     check("普通停止仍是原文案", "已按请求停止" in text, text)
 
+    # 2026-12-10 真机回归：OpenCode 的 denials 曾经是字符串，`d.get(...)`
+    # 直接抛 `'str' object has no attribute 'get'`，用户看到的是「桥内部错误」。
+    for shape, want in ((["shell: {\"resources\": [\"x\"]}"], "shell"),
+                        ([{"tool_name": "edit", "tool_input": {}}], "edit")):
+        res2 = dict(res, denials=shape)
+        f._stopped_by_deny[("remote:win", 9)] = True   # 真机路径：这是点「拒绝」
+        f._report_remote(job, res2, "/tmp", "")
+        text = f.bus.sent[-1]["body"]["text"]
+        check("denials=%s 形状不抛异常且报出 %s"
+              % (type(shape[0]).__name__, want),
+              want in text, text[-80:])
+
+    # 2026-12-11 真机：`/stop` 会把挂着的审批按拒绝收口，但那是停止的副作用，
+    # 回执里不该再追加「权限拦截」（用户看到的是“我让它停”，不是“它被拦”）。
+    f._report_remote(job, dict(res, denials=[{"tool_name": "edit"}]),
+                     "/tmp", "")
+    text = f.bus.sent[-1]["body"]["text"]
+    check("主动停止不追加「权限拦截」", "权限拦截" not in text, text)
+
+    # 2026-12-10 真机：OpenCode 拒绝后终态是 interrupted，runner 的 stopped
+    # 仍是 False；拒绝时已立旗 ⇒ 回执仍必须说「已拒绝」，不能说「执行出错」。
+    f._stopped_by_deny[("remote:win", 9)] = True
+    res_i = dict(res, stopped=False, is_error=True, subtype="interrupted",
+                 text="OpenCode 本轮没有给出结果：状态=interrupted",
+                 denials=["edit: {...}"])
+    f._report_remote(job, res_i, "/tmp", "")
+    text = f.bus.sent[-1]["body"]["text"]
+    check("interrupted + 已记拒绝 ⇒ 仍说「已拒绝」", "已拒绝" in text, text)
+    check("interrupted 不报「执行出错」", "执行出错" not in text, text)
+
+
+def test_deny_flag_before_decision():
+    print("\n== 拒绝旗子在写决策之前就立好（2026-12-10 真机竞态） ==")
+
+    class Stub(CoreMixin):
+        def __init__(self):
+            self.allow_users = []
+            self.allow_chats = []
+            self._approval_lock = threading.Lock()
+            self._approvals = {"rid9": {"chatid": "cid", "chat_type": 2,
+                                        "userid": "u1", "slot": None,
+                                        "resolved": False, "req": {}}}
+            self._stopped_by_deny = {}
+            self.flag_at_decide = []
+            self.stopped_calls = []
+
+        def _approval_decide(self, rid, allow, why="用户"):
+            self.flag_at_decide.append(
+                bool(self._stopped_by_deny.get(("cid", 2))))
+
+        def plat_approval_update_card(self, *a):
+            return True
+
+        def plat_send_text(self, *a):
+            pass
+
+        def _approval_resolve(self, rid):
+            pass
+
+        def _deny_and_stop(self, *a, **kw):
+            self.stopped_calls.append((a, kw))
+
+    s = Stub()
+    s.core_handle_card_action({"key": "approve_no", "userid": "u1",
+                               "chatid": "cid", "chat_type": 2,
+                               "task_id": "rid9"})
+    check("写决策时旗子已立", s.flag_at_decide == [True], repr(s.flag_at_decide))
+    check("决策之后仍走 _deny_and_stop（且不重复立旗）",
+          len(s.stopped_calls) == 1
+          and s.stopped_calls[0][1].get("already_marked") is True,
+          repr(s.stopped_calls))
+
+    # 远程任务：卡片落在执行端会话，旗子必须落在**任务槽位**上，
+    # 否则 `_report_remote` 按 ("remote:win", 9) 取不到它。
+    s2 = Stub()
+    s2._approvals = {"rid10": {"chatid": "openchat", "chat_type": 2,
+                               "userid": "u1", "slot": ("remote:win", 9),
+                               "resolved": False, "req": {}}}
+    s2._stopped_by_deny = {}
+    s2.flag_at_decide = []
+    s2.core_handle_card_action({"key": "approve_no", "userid": "u1",
+                                "chatid": "openchat", "chat_type": 2,
+                                "task_id": "rid10"})
+    check("远程卡片：旗子落在任务槽位",
+          s2._stopped_by_deny.get(("remote:win", 9)) is True,
+          repr(s2._stopped_by_deny))
+
+
+def test_deny_mark_not_repeated():
+    print("\n== already_marked=True 不重复立旗（防过期旗子污染下一轮） ==")
+
+    class S(CoreMixin):
+        def __init__(self):
+            self.approval_dir = ""
+            self._approvals = {}
+            self._approval_lock = threading.Lock()
+            self._stopped_by_deny = {}
+            self._job_lock = threading.Lock()
+            self._runners = {}
+
+        def _approval_decide(self, *a, **kw):
+            pass
+
+        def _approval_resolve(self, *a, **kw):
+            pass
+
+        def plat_approval_update_card(self, *a, **kw):
+            return True
+
+    s = S()
+    s._deny_and_stop("remote:win", 9, slot=("remote:win", 9),
+                     already_marked=True)
+    check("已立过 ⇒ 不再立", ("remote:win", 9) not in s._stopped_by_deny,
+          repr(s._stopped_by_deny))
+    s._deny_and_stop("remote:win", 9)
+    check("没立过 ⇒ 照常立", s._stopped_by_deny.get(("remote:win", 9)) is True,
+          repr(s._stopped_by_deny))
+
 
 def main():
     test_chunks()
@@ -466,6 +584,8 @@ def main():
     test_deny_local_unchanged()
     test_stop_cancels_remote_cards()
     test_report_remote_deny_text()
+    test_deny_flag_before_decision()
+    test_deny_mark_not_repeated()
     print()
     if FAIL:
         print("❌ 失败 %d 项：" % len(FAIL))

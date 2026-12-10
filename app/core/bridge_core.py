@@ -48,6 +48,23 @@ def _llm_release(task_id):
         _LLM_RUNNING.discard(task_id)
 
 
+def _denial_names(denials):
+    """把 `res["denials"]` 归一成一行工具名。
+
+    两种形状都接受：Claude 给 `{"tool_name": …}`，OpenCode 给 `"tool: {…}"`
+    字符串。**这里是回执渲染 —— 形状不认识也不能把整轮任务打死**。
+    2026-12-10 真机：OpenCode 上点「拒绝」⇒ `'str' object has no attribute 'get'`，
+    用户收到的是一条「桥内部错误」，而不是「已拒绝」。
+    """
+    names = set()
+    for d in (denials or []):
+        if isinstance(d, dict):
+            names.add(str(d.get("tool_name") or "?"))
+        else:
+            names.add(str(d).split(":", 1)[0].strip() or "?")
+    return ", ".join(sorted(names))
+
+
 class ProgressPump:
     """收 `Runner` 报来的工具进度，节流后更新**流式气泡**（与 ack/正文同一个 id）。
 
@@ -833,7 +850,7 @@ class CoreMixin:
         if status is None:
             status = getattr(self.runner, "kill_status", "")
         if killed or status == "killed":
-            return "⏹ 已停止当前任务（进程树已清理）。"
+            return "⏹ 已停止当前任务。"
         if status == "failed":
             return ("⚠️ 停止命令已发出，但**进程 5 秒内没有退出** —— 它可能还在跑。\n\n"
                     "> 请到电脑上按 PID 确认（`tasklist /FI \"PID eq <pid>\"`），"
@@ -2857,7 +2874,18 @@ class CoreMixin:
             log.info("[approval] %s ⇒ 同会话 %d 条待审批按拒绝收口", why, done)
         return done
 
-    def _deny_and_stop(self, chatid, chat_type, why="用户拒绝", slot=None):
+    def _mark_denied(self, chatid, chat_type, slot=None):
+        """立"这次是用户拒绝"的旗子。
+
+        ⚠️ **必须在写 `.decision` 之前调用**：执行端可能在 `.decision` 落盘的
+        同一瞬间就结束本轮（OpenCode 拒绝后会自己发 `interrupted`）。
+        等改完卡片、走到 `_deny_and_stop` 再立旗就晚了 —— 回执会被判成
+        "普通停止"而不是"已拒绝"（2026-12-10 真机实测）。
+        """
+        self._stopped_by_deny[tuple(slot) if slot else (chatid, chat_type)] = True
+
+    def _deny_and_stop(self, chatid, chat_type, why="用户拒绝", slot=None,
+                       already_marked=False):
         """点「拒绝」= **终止本轮任务**（用户 2026-11-05 拍板）。
 
         为什么不是"只拒这一次"：拒绝的语义是"这件事到此为止"。不停的话，模型会换个
@@ -2875,6 +2903,12 @@ class CoreMixin:
              而卡片回调只有约 3 秒预算（飞书超时会判失败）。
         """
         stop_key = tuple(slot) if slot else (chatid, chat_type)
+        # 卡片那条路已经在写 `.decision` **之前**立好旗子（`_mark_denied`）；
+        # 那边必须传 `already_marked=True` —— 此刻再立一次会留下**过期的旗子**，
+        # 因为执行端可能早已回传结果、`_report_remote` 已经把它取走了，
+        # 下一个同槽位的任务就会被误报成「已拒绝」。
+        if not already_marked:
+            self._mark_denied(chatid, chat_type, slot)
         with self._approval_lock:
             mine = [(r, v) for r, v in self._approvals.items()
                     if self._approval_matches(v, chatid, chat_type, slot)]
@@ -2897,7 +2931,6 @@ class CoreMixin:
         if pending:
             log.info("[approval] 拒绝 ⇒ 同会话另外 %d 条待审批一并按拒绝处理",
                      len(pending))
-        self._stopped_by_deny[stop_key] = True
         threading.Thread(target=self._stop_for_deny, args=stop_key,
                          daemon=True, name="deny-stop").start()
 
@@ -3661,29 +3694,38 @@ class CoreMixin:
                          since=job.get("_side0"))
             return
 
+        # 旗子在 `_deny_and_stop` 一开始就立好了；这里**先取再判**，
+        # 免得"这一轮结束了、stopped 却没置上"时旗子留到下一轮。
+        denied = self._stopped_by_deny.pop((chatid, chat_type), False)
+        stopped = bool(res["stopped"]) or (
+            res.get("subtype") == "interrupted" and not res["timed_out"])
+
         if res["timed_out"]:
             msg = (f"⏱ **超时（{self.runner.timeout}s）**\n\n"
                    f"> 语义是**结果未知**：任务可能已经执行了一部分，也可能没有。\n"
                    f"> 重试前请先核实实际状态，别直接重发。\n"
                    f"> 想改超时：`.env` 里的 `CC_TIMEOUT_SEC`。")
-        elif res["stopped"]:
+        elif stopped:
             # ⚠️ 按**会话**读：别的窗口拒绝了一件不相干的事，不能把这个窗口的
             # `/stop` 也说成"已拒绝"（两个会话现在可以同时跑）。
-            if self._stopped_by_deny.pop((chatid, chat_type), False):
+            if denied:
                 # 被「拒绝」终止：话要说得像"你拒绝了这件事"，不是"有人按了 /stop"
                 msg = ("🚫 **已拒绝，本轮任务已停止。**\n"
                        "> 这次调用没有执行，后面的步骤也不会再问。"
                        "要它做别的事，请重新发一条指令。")
             else:
-                msg = "⏹ 已按 `/stop` 停止（进程树已清理）。"
+                msg = "⏹ 已按 `/stop` 停止。"
         elif res["is_error"]:
             msg = (f"❌ **执行出错**（subtype=`{res['subtype']}`，rc={res['rc']}）\n\n"
                    f"```\n{(res['text'] or '（无输出）')[:3000]}\n```")
         else:
             msg = res["text"] or "（无文本输出）"
 
-        if res["denials"]:
-            names = ", ".join(sorted({d.get("tool_name", "?") for d in res["denials"]}))
+        # 主动 `/stop` 时，挂着的审批会被按拒绝收口；那次"拒绝"是停止的副作用，
+        # 不该在回执里再说成"被权限拦截"（2026-12-11 真机）。手动点「拒绝」
+        # 终止的那一轮 denied=True，仍保留这一行。
+        if res["denials"] and (not stopped or denied):
+            names = _denial_names(res["denials"])
             msg += f"\n\n> ⚠️ 本次被权限拦截：{names}"
         if res.get("usage_footer"):
             self._last_usage[(chatid, job["userid"])] = res["usage_footer"]
@@ -3709,30 +3751,35 @@ class CoreMixin:
         if res.get("fatal"):
             self._remote_result(job, res["text"], is_error=True)
             return
+        # 同 `_report`：旗子先取再判；`interrupted` 是"被中断"的硬证据
+        # （OpenCode 拒绝后会自己发这个终态，见 harness_opencode.run）。
+        denied = self._stopped_by_deny.pop((job["chatid"], job["chat_type"]), False)
+        stopped = bool(res["stopped"]) or (
+            res.get("subtype") == "interrupted" and not res["timed_out"])
         if res["timed_out"]:
             msg = (f"⏱ 执行端超时（{self.runner.timeout}s）—— 结果未知，"
                    f"请先核实实际状态再重试。")
-        elif res["stopped"]:
+        elif stopped:
             # 按**任务槽位**读"是不是被拒绝终止的"（远程任务的槽位是合成键）。
-            if self._stopped_by_deny.pop((job["chatid"], job["chat_type"]), False):
+            if denied:
                 msg = ("🚫 已拒绝，本轮任务已停止。\n"
                        "> 这次调用没有执行，后面的步骤也不会再问。")
             else:
-                msg = "⏹ 已按请求停止（进程树已清理）。"
+                msg = "⏹ 已按请求停止。"
         elif res["is_error"]:
             msg = (f"❌ 执行出错（subtype=`{res['subtype']}`，rc={res['rc']}）\n\n"
                    f"```\n{(res['text'] or '（无输出）')[:3000]}\n```")
         else:
             msg = res["text"] or "（无文本输出）"
-        if res["denials"]:
-            names = ", ".join(sorted({d.get("tool_name", "?")
-                                      for d in res["denials"]}))
+        # 同 `_report`：`/stop` 自动收口的拒绝是停止的副作用，不再追加拦截行。
+        if res["denials"] and (not stopped or denied):
+            names = _denial_names(res["denials"])
             msg += f"\n\n> ⚠️ 执行端权限拦截：{names}"
         if res.get("usage_footer"):
             msg += res["usage_footer"]
         self._remote_result(job, note + msg,
                             is_error=bool(res["is_error"] or res.get("fatal")),
-                            stopped=bool(res["stopped"]))
+                            stopped=bool(stopped))
         # 远程会话同样按 origin 落库：同一 origin 的后续请求可续接。
         if res.get("session_id"):
             chatid, userid = job["chatid"], job["userid"]
@@ -4031,6 +4078,9 @@ class CoreMixin:
             # ⚠️ 顺序有讲究：平台的更新窗口只有 **5 秒**（实测文档原文），
             #    而 `send_markdown` 要等回执（最多 15 秒）⇒ **先决定、再更新卡片**，
             #    卡片更新成功后**不再发文字**（卡片本身就是反馈，少一条噪音）。
+            # 拒绝的旗子必须赶在 `.decision` 之前：执行端可能同一瞬间就结束本轮。
+            if not allow:
+                self._mark_denied(chatid, chat_type, info.get("slot"))
             self._approval_decide(rid, allow)
             if not self.plat_approval_update_card(act.get("reply_token") or "",
                                                   info.get("req") or {}, allow, userid):
@@ -4043,7 +4093,8 @@ class CoreMixin:
                 # 卡片先变成「已拒绝」，用户立刻看到反馈，然后才去停进程。
                 # `slot`：远程任务的卡片在执行端会话，进程却在合成槽位 ——
                 # 必须按槽位停，否则会杀掉执行端不相干的本地任务（2026-12-09 实测）。
-                self._deny_and_stop(chatid, chat_type, slot=info.get("slot"))
+                self._deny_and_stop(chatid, chat_type, slot=info.get("slot"),
+                                    already_marked=True)
             return
         log.info("[card] 未知 event_key=%r，忽略", key)
 

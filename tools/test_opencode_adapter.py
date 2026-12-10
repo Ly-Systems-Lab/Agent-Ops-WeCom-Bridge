@@ -143,7 +143,8 @@ def test_permission():
     reply2 = [c for c in srv2.calls if c[1].endswith("/reply")]
     check("deny ⇒ reply reject",
           reply2 and reply2[-1][2].get("decision") == "reject", repr(reply2))
-    check("deny 记进 denials", st2.denials and "edit" in st2.denials[0],
+    check("deny 记进 denials（dict 形状，与 Claude 一致）",
+          st2.denials and st2.denials[0].get("tool_name") == "edit",
           repr(st2.denials))
 
     # 没有审批入口 ⇒ fail-closed
@@ -197,6 +198,71 @@ def test_run_mapping():
     check("理由点名令牌闸门", "令牌闸门" in caps.contract_why(), caps.contract_why())
 
 
+def test_interrupted_marks_stopped():
+    print("\n== 终态 interrupted（权限拒绝后服务端自报）⇒ stopped ==")
+    srv = FakeServer(text="")
+
+    def on_prompt(sid):
+        srv.runs[sid].on_event("session.execution.interrupted", {})
+
+    srv.on_prompt = on_prompt
+    r = oc.OpencodeRunner(server=srv, timeout=5)
+    res = r.run("hi", None, "/x")
+    # 2026-12-10 真机：OpenCode 拒绝权限后会自己发 interrupted，而桥的
+    # 「拒绝 ⇒ 停止」线程可能晚一拍置 `_stopped` ⇒ 回执被误报成执行出错。
+    check("interrupted ⇒ stopped=True", res["stopped"] is True, res.get("stopped"))
+    check("interrupted ⇒ ok=False", res["ok"] is False, res.get("ok"))
+
+
+def test_reply_404_is_benign():
+    print("\n== 停止后迟到的 reject：404 记 info，不抛 ==")
+
+    class Err404(FakeServer):
+        def call(self, method, path, body=None, timeout=30):
+            if path.endswith("/reply"):
+                raise RuntimeError(
+                    'HTTP 404 /api/session/ses_x/permission/per_x/reply：'
+                    '{"_tag":"PermissionNotFoundError","requestID":"per_x",'
+                    '"message":"Permission request not found: per_x"}')
+            return super().call(method, path, body, timeout)
+
+    class Err500(FakeServer):
+        def call(self, method, path, body=None, timeout=30):
+            if path.endswith("/reply"):
+                raise RuntimeError("HTTP 500 boom")
+            return super().call(method, path, body, timeout)
+
+    rec = []
+
+    class Rec:
+        def info(self, fmt, *a):
+            rec.append(("info", fmt % a))
+
+        def error(self, fmt, *a):
+            rec.append(("error", fmt % a))
+
+        debug = warning = info
+
+    old = oc.log
+    oc.log = Rec()
+    try:
+        oc._RunState(Err404(), "ses_x", "", "", "/tmp", 5, None) \
+            ._reply("per_x", "reject")
+    finally:
+        oc.log = old
+    check("404 ⇒ info 级", bool(rec) and rec[-1][0] == "info", repr(rec))
+    check("文案点明随停止消失", "消失" in (rec[-1][1] if rec else ""), repr(rec))
+
+    rec.clear()
+    oc.log = Rec()
+    try:
+        oc._RunState(Err500(), "ses_x", "", "", "/tmp", 5, None) \
+            ._reply("per_x", "reject")
+    finally:
+        oc.log = old
+    check("真错误仍是 error 级", bool(rec) and rec[-1][0] == "error", repr(rec))
+
+
 def test_mode_rules_in_run():
     print("\n== run() 按 CC_MODE / CC_APPROVAL_AUTO 选会话规则 ==")
 
@@ -227,6 +293,8 @@ def main():
     test_permission()
     test_latest_text()
     test_run_mapping()
+    test_interrupted_marks_stopped()
+    test_reply_404_is_benign()
     test_mode_rules_in_run()
     print()
     if FAIL:
