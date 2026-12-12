@@ -35,7 +35,7 @@ class WeComRenderMixin:
         （2026-10-29，见 DECISIONS §21.9）。"""
         return {
             "card_type": "button_interaction",
-            "source": {"desc": "Agent-Ops-WeCom-Bridge"},
+            "source": {"desc": "Agent-Ops-Nexus"},
             # 标题用**群里的机器人名**（`WECOM_BOT_NAME`），不硬编码项目名 ——
             # 卡片上写一个群里不存在的名字比不写更糟。
             # 不硬编码「Claude Code」：换 harness（OpenCode 等）时由 `agent_label`
@@ -91,7 +91,7 @@ class WeComRenderMixin:
         ]
         return {
             "card_type": "button_interaction",
-            "source": {"desc": "Agent-Ops-WeCom-Bridge"},
+            "source": {"desc": "Agent-Ops-Nexus"},
             "main_title": {"title": "需要你确认",
                            "desc": f"{tool_desc(tool, req.get('tool_input'))}"},
             "horizontal_content_list": _cap_rows(rows, "审批卡"),
@@ -111,7 +111,7 @@ class WeComRenderMixin:
         tool = req.get("tool_name") or "?"
         return {
             "card_type": kind,
-            "source": {"desc": "Agent-Ops-WeCom-Bridge"},
+            "source": {"desc": "Agent-Ops-Nexus"},
             "main_title": {"title": "已允许" if allow else "已拒绝",
                            "desc": tool_desc(tool, req.get("tool_input"))},
             "horizontal_content_list": [
@@ -127,7 +127,7 @@ class WeComRenderMixin:
             "card_action": {"type": 1, "url": "https://work.weixin.qq.com"},
         } if kind == "text_notice" else {
             "card_type": "button_interaction",
-            "source": {"desc": "Agent-Ops-WeCom-Bridge"},
+            "source": {"desc": "Agent-Ops-Nexus"},
             "main_title": {"title": "已允许" if allow else "已拒绝",
                            "desc": tool_desc(tool, req.get("tool_input"))},
             "horizontal_content_list": [

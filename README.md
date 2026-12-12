@@ -1,10 +1,10 @@
-# Agent-Ops-WeCom-Bridge
+# Agent-Ops-Nexus
 
 **为多平台打造的重算力 Agent 控制台与运维网关**
 
 同一份内核已在**飞书**与 **Slack** 上真机打通 —— **平台是入口，不是身份。**
 
-> 🔗 **AO 系统** · [🧠 控制面（本仓）](https://github.com/Ly-Systems-Lab/Agent-Ops-WeCom-Bridge) · [🔌 数据面 · Edge-Hub](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub) · [🔭 总蓝图 · Architecture](https://github.com/Ly-Systems-Lab/Agent-Ops-Architecture)
+> 🔗 **AO 系统** · [🧠 控制面（本仓）](https://github.com/Ly-Systems-Lab/Agent-Ops-Nexus) · [🔌 数据面 · Edge-Hub](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub) · [🔭 总蓝图 · Architecture](https://github.com/Ly-Systems-Lab/Agent-Ops-Architecture)
 >
 > 企业微信（推荐）可作为你的调度台：Claude Code 等重算力 Agent 在这里被指挥、被看见、被拦下
 > （流式进度、打断、权限拦截），原生打通 MQTT 还能直接触达物理世界。
@@ -13,7 +13,7 @@
 >
 > | 仓 | 角色 | 状态 |
 > |---|---|---|
-> | **本仓** · [`Agent-Ops-WeCom-Bridge`](https://github.com/Ly-Systems-Lab/Agent-Ops-WeCom-Bridge) | 控制面 · 人 ⇄ Agent | 已公开 |
+> | **本仓** · [`Agent-Ops-Nexus`](https://github.com/Ly-Systems-Lab/Agent-Ops-Nexus) | 控制面 · 人 ⇄ Agent | 已公开 |
 > | [`Agent-Ops-Edge-Hub`](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub) | 数据面 · Agent ⇄ 物理世界（MQTT / 端侧设备） | 已公开 |
 > | [`Agent-Ops-Architecture`](https://github.com/Ly-Systems-Lab/Agent-Ops-Architecture) | 总蓝图 · 《协同宣言》与全景架构（只有文档，不含代码） | 已公开 |
 >

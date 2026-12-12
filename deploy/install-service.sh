@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Agent-Ops WeCom Bridge · systemd 安装脚本（Linux）
+# Agent-Ops Nexus · systemd 安装脚本（Linux）
 #
 # 用法（在仓库根目录）：
 #   sudo bash deploy/install-service.sh install      # 安装并启动

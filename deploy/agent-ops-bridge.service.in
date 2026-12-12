@@ -1,5 +1,5 @@
 [Unit]
-Description=Agent-Ops WeCom Bridge
+Description=Agent-Ops Nexus
 After=network-online.target
 Wants=network-online.target
 

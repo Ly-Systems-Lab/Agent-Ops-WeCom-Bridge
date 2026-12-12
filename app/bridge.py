@@ -452,7 +452,7 @@ def demo_card(kind):
         # 必填：main_title / button_list / task_id（task_id 同一机器人不许重复）
         return {
             "card_type": "button_interaction",
-            "source": {"desc": "Agent-Ops-WeCom-Bridge 探针"},
+            "source": {"desc": "Agent-Ops-Nexus 探针"},
             "main_title": {"title": "按钮卡片测试", "desc": "点任意一个，看回调里回来什么"},
             "sub_title_text": "这张卡片只用来验证长连接模式能否下发可点击卡片。",
             "button_list": [
@@ -466,7 +466,7 @@ def demo_card(kind):
     # text_notice：main_title / sub_title_text 至少一项
     return {
         "card_type": "text_notice",
-        "source": {"desc": "Agent-Ops-WeCom-Bridge 探针"},
+        "source": {"desc": "Agent-Ops-Nexus 探针"},
         "main_title": {"title": "文本卡片测试", "desc": "长连接模式 · 无回调要求"},
         "sub_title_text": f"如果你看到这张卡片，说明长连接机器人能发 template_card（{ts}）。",
         "horizontal_content_list": [
