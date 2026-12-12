@@ -106,6 +106,24 @@ v1.0.0 之前那几条是补记的 —— 格式一致，但当时并不全。
 
 ## 七、版本记录
 
+### 2026-12-12 · **v2.2.2**（项目更名：`Agent-Ops-Nexus`）
+
+**没有行为改动**：这一版只改仓名、对外展示名与文档；运行时标识符与 v2.2.1 完全一致。
+
+- 仓名 `Agent-Ops-WeCom-Bridge` → **`Agent-Ops-Nexus`**；旧链接自动跳转（GitHub 301 / Gitee 302，已实测）。
+- README 章节重排；与 v2 多 Agent 协同对齐措辞：Agent 之间不私聊，协作走可留痕的任务信封；人是唯一的仲裁收口。
+- 运行时标识符**不变**：互斥量 / 计划任务名 / User-Agent 仍是 `wecom-cc-bridge`。
+- 已部署目录无需改名；`git pull` 后重启一次即可。
+
+| 文件 | 能否整份替换 | 你要动脑的地方 |
+|---|---|---|
+| `README.md` | ✅ | 只改文档 |
+| `NOTICE` | ✅ | 名称 + “Formerly known as” 行 |
+| `VERSION` | ✅ | 2.2.2 |
+| `docs/claude-code-wecom-guide.md` | ✅ | 只改标题与 clone 目录名 |
+| `deploy/*` | ✅ | 只改 systemd 描述文案 |
+| `app/bridge.py` / `app/platforms/wecom/render.py` | ⚠️ **需看** | 只改卡片 `source.desc`；改过展示文案的先 diff |
+
 ### 2026-12-11 · **v2.2.1**（OpenCode 执行端的拒绝 / 停止回执修正）
 
 **没有新能力**：这一版只修「执行端换成 OpenCode 后」暴露的真机缺陷与三处文案/日志；
